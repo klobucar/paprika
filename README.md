@@ -78,7 +78,9 @@ Paste the public key into your Git host's SSH key settings or add it to a server
 | `paprika generate NAME --curve p256` | `ecdsa-sha2-nistp256` | Secure Enclave |
 | `paprika generate NAME --pq` | `ssh-mldsa44-ed25519` | Software, wrapped by the Secure Enclave |
 
-P-384 is the default because the NSA's December 2026 advisory lists elliptic curves other than P-384 and P-521 for replacement. Use `--curve p256` for a server that doesn't accept P-384, or if `generate` reports that your Mac's enclave can't create a P-384 key. P-384 in the enclave was tested on macOS 27. Keys you generated before this change are P-256 and keep working.
+P-384 is the default because the NSA's December 2026 advisory lists elliptic curves other than P-384 and P-521 for replacement. Use `--curve p256` for a server that doesn't accept P-384, or if `generate` reports that your Mac's enclave can't create a P-384 key. Keys you generated before this change are P-256 and keep working.
+
+> **Note:** Apple doesn't document P-384 in the Secure Enclave. Its documentation and CryptoKit list only P-256 for elliptic curves. On macOS 27 the Security framework creates P-384 keys that report the Secure Enclave token and refuse export, and Paprika relies on that. It was tested on macOS 27 only. If a Mac or macOS version doesn't support it, `generate` fails with an error and never falls back to a weaker or software key.
 
 `--pq` creates a post-quantum key: ML-DSA-44 and Ed25519 together, the hybrid that OpenSSH 10.6 added. A forger has to break both. Servers and anyone verifying your signatures need OpenSSH 10.6 or later. This key is not a Secure Enclave key; read [Post-quantum keys](#post-quantum-keys) before you use one.
 
@@ -89,7 +91,7 @@ What the Secure Enclave can hold, as of macOS 27:
 | Algorithm | In enclave | SSH / Git |
 |---|---|---|
 | P-256 | yes | yes |
-| P-384 | yes | yes |
+| P-384 | yes (undocumented) | yes |
 | P-224 | no | no |
 | P-521 | no | yes |
 | Ed25519 | no | yes |
