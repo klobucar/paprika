@@ -19,7 +19,7 @@ Paprika is for sitting at a Mac with Touch ID. Scheduled jobs, CI runners, and h
 
 ## Build and install
 
-Paprika is a source-only preview. You'll need macOS 14 or later, Swift 5.10 or later, a Mac with Secure Enclave and Touch ID, and a paid Apple Developer membership for signing. A notarized download and Homebrew install are planned.
+Paprika is a source-only preview. You'll need macOS 14 or later, Xcode 26 or later to build, a Mac with Secure Enclave and Touch ID, and a paid Apple Developer membership for signing. A notarized download and Homebrew install are planned.
 
 1. Build the release binary.
 
@@ -68,6 +68,22 @@ paprika show github | pbcopy
 
 Paste the public key into your Git host's SSH key settings or add it to a server's `~/.ssh/authorized_keys`. Then use `ssh` or `git push` as usual. Touch ID comes up when the client requests a signature. To print the key's SHA-256 fingerprint, run `paprika show github --fingerprint`.
 
+### Key types
+
+`paprika generate` creates an ECDSA P-384 key inside the Secure Enclave. Two flags change that.
+
+| Command | Key type | Where the private key lives |
+|---|---|---|
+| `paprika generate NAME` | `ecdsa-sha2-nistp384` | Secure Enclave |
+| `paprika generate NAME --curve p256` | `ecdsa-sha2-nistp256` | Secure Enclave |
+| `paprika generate NAME --pq` | `ssh-mldsa44-ed25519` | Software, wrapped by the Secure Enclave |
+
+P-384 is the default because the NSA's December 2026 advisory lists elliptic curves other than P-384 and P-521 for replacement. Use `--curve p256` for a server that doesn't accept P-384, or if `generate` reports that your Mac's enclave can't create a P-384 key. P-384 in the enclave was tested on macOS 27. Keys you generated before this change are P-256 and keep working.
+
+`--pq` creates a post-quantum key: ML-DSA-44 and Ed25519 together, the hybrid that OpenSSH 10.6 added. A forger has to break both. Servers and anyone verifying your signatures need OpenSSH 10.6 or later. This key is not a Secure Enclave key; read [Post-quantum keys](#post-quantum-keys) before you use one.
+
+There is no P-224 or P-521 option. The enclave can't create either, and SSH has no P-224 key type.
+
 `paprika delete github` permanently deletes the key. Make sure you still have another way into any account or server that uses it. To stop the background agent and remove its launchd entry while keeping your keys, use `paprika uninstall`.
 
 ### Sign Git commits
@@ -90,11 +106,25 @@ Forward your agent only to hosts you trust. A privileged process on the remote h
 
 ## Threat model
 
-Paprika generates ECDSA P-256 keys inside the Secure Enclave. The private key is tied to that Mac and can't be exported or backed up. Each signing request gets a fresh authentication context. If your enrolled fingerprints change, you'll need to generate new keys and replace the public keys wherever you registered them.
+Paprika generates ECDSA P-384 and P-256 keys inside the Secure Enclave. The private key is tied to that Mac and can't be exported or backed up. Each signing request gets a fresh authentication context. If your enrolled fingerprints change, you'll need to generate new keys and replace the public keys wherever you registered them.
 
 The agent listens on a local Unix socket at `~/.paprika/agent.sock`. It checks ownership of the socket directory, sets directory permissions to `0700` and socket permissions to `0600`, and caps incoming messages at 256 KiB.
 
 A process running as you can still ask the agent to sign. Decline Touch ID prompts you didn't expect. Paprika assumes macOS and the Secure Enclave are trusted. For vulnerability reports, see the [security policy](SECURITY.md).
+
+### Post-quantum keys
+
+A `--pq` key gives up Paprika's main guarantee. The Secure Enclave can't run ML-DSA-44 or Ed25519, so the private key is a software key.
+
+- **At rest:** the key is encrypted to an ML-KEM-1024 key that lives in the enclave and requires Touch ID. The encrypted record is in the keychain, readable only by Paprika. A copied disk or backup holds nothing usable.
+- **While signing:** Touch ID unlocks the enclave key, the private key is decrypted into the agent's memory, the agent signs, and it wipes the key. Malware that can read the agent's memory at that moment could copy the key and sign with it from then on. With an enclave key, the most it can get is one signature per Touch ID approval.
+- **Wiping is best effort.** Swift and CryptoKit can leave copies that Paprika can't reach.
+
+`paprika generate --pq` prints this warning, `paprika status --keys` marks these keys, and the agent logs a warning each time one signs.
+
+Whether to use one is a trade. A P-384 key can't be copied off the Mac but will fall to a large quantum computer. A `--pq` key resists that but can be stolen by malware on your Mac. Paprika will move post-quantum keys into the enclave if Apple adds ML-DSA-44 and Ed25519 to it, or if SSH gains a key type for ML-DSA-65 or ML-DSA-87, which the enclave already has.
+
+The ML-DSA-44 code is [mldsa-native](https://github.com/pq-code-package/mldsa-native), copied unmodified into `Sources/CMLDSA44` at a pinned release.
 
 ## Status and logs
 
