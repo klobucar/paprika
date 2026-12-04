@@ -1,5 +1,5 @@
 /* ML-DSA-44 (FIPS 204) for Paprika's ssh-mldsa44-ed25519 keys.
- * A thin wrapper around the vendored mldsa-native; see ../VENDORED.md. */
+ * A thin wrapper around the mldsa-native submodule; see ../VENDORED.md. */
 #ifndef PAPRIKA_MLDSA44_H
 #define PAPRIKA_MLDSA44_H
 

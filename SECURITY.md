@@ -39,7 +39,7 @@ In scope:
 
 - Key material leaving the Secure Enclave through any code path in this repository, for P-384 and P-256 keys
 - A post-quantum (`--pq`) private key reaching disk unencrypted, being decrypted without Touch ID, or staying in memory after a signature
-- Bugs in how Paprika builds or calls the vendored ML-DSA-44 code in `Sources/CMLDSA44`
+- Bugs in how Paprika builds or calls the ML-DSA-44 code in `Sources/CMLDSA44`
 - Signing operations succeeding without a fresh Touch ID authentication
 - Socket protocol bugs that could let an unprivileged local process impersonate a signed identity
 - Denial of service against the agent via malformed SSH agent protocol frames

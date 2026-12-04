@@ -1,4 +1,4 @@
-/* Paprika's build settings for the vendored mldsa-native. See VENDORED.md. */
+/* Paprika's build settings for the mldsa-native submodule. See VENDORED.md. */
 #ifndef PAPRIKA_MLDSA44_CONFIG_H
 #define PAPRIKA_MLDSA44_CONFIG_H
 

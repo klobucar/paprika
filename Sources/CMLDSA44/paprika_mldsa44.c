@@ -1,5 +1,8 @@
-/* Builds the vendored mldsa-native as a single compilation unit and exposes
+/* Builds the mldsa-native submodule as a single compilation unit and exposes
  * the three operations Paprika needs. See VENDORED.md. */
+#if !__has_include("mldsa-native/mldsa/mldsa_native.h")
+#error "mldsa-native is missing. Run: git submodule update --init"
+#endif
 #define MLD_CONFIG_FILE "paprika_mldsa44_config.h"
 #include "mldsa-native/mldsa/mldsa_native.h"
 

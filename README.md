@@ -24,7 +24,7 @@ Paprika is a source-only preview. You'll need macOS 14 or later, Xcode 26 or lat
 1. Build the release binary.
 
    ```sh
-   git clone https://github.com/klobucar/paprika.git
+   git clone --recurse-submodules https://github.com/klobucar/paprika.git
    cd paprika
    swift build -c release
    ```
@@ -124,7 +124,7 @@ A `--pq` key gives up Paprika's main guarantee. The Secure Enclave can't run ML-
 
 Whether to use one is a trade. A P-384 key can't be copied off the Mac but will fall to a large quantum computer. A `--pq` key resists that but can be stolen by malware on your Mac. Paprika will move post-quantum keys into the enclave if Apple adds ML-DSA-44 and Ed25519 to it, or if SSH gains a key type for ML-DSA-65 or ML-DSA-87, which the enclave already has.
 
-The ML-DSA-44 code is [mldsa-native](https://github.com/pq-code-package/mldsa-native), copied unmodified into `Sources/CMLDSA44` at a pinned release.
+The ML-DSA-44 code is [mldsa-native](https://github.com/pq-code-package/mldsa-native), a git submodule in `Sources/CMLDSA44` pinned to a release. If you cloned without `--recurse-submodules`, run `git submodule update --init` before building.
 
 ## Status and logs
 
