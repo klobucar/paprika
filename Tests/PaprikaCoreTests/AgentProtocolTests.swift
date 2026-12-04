@@ -7,12 +7,20 @@ import Security
 class MockKeyManager: KeyManager {
     // Keep a persistent key for the test session
     private var testKey: SecKey?
-    
-    override init() {
-         super.init()
+    let curve: ECCurve
+
+    override convenience init() {
+        self.init(curve: .p256)
+    }
+
+    /// A software key on `curve`, standing in for a Secure Enclave key.
+    init(curve: ECCurve) {
+         self.curve = curve
+         // Never the real keychain: an empty scratch store for post-quantum keys.
+         super.init(postQuantum: scratchPostQuantumStore())
          let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeySizeInBits as String: 256
+            kSecAttrKeySizeInBits as String: curve.bits
         ]
         var error: Unmanaged<CFError>?
         testKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error)
@@ -40,11 +48,21 @@ class MockKeyManager: KeyManager {
             throw KeyManagerError.signingFailed("No test key available")
         }
         var error: Unmanaged<CFError>?
-        guard let signature = SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, data as CFData, &error) else {
+        guard let signature = SecKeyCreateSignature(key, curve.signatureAlgorithm, data as CFData, &error) else {
             throw KeyManagerError.signingFailed(error?.takeRetainedValue().localizedDescription ?? "Error")
         }
         return signature as Data
     }
+}
+
+/// A post-quantum key store in a temp directory, with no Touch ID
+/// requirement on its wrapping key. KeyManager defaults to the user's
+/// keychain, which tests must never read or write.
+func scratchPostQuantumStore() -> PostQuantumKeyStore {
+    PostQuantumKeyStore(
+        storage: DirectoryRecordStorage(directory: FileManager.default.temporaryDirectory
+            .appendingPathComponent("paprika-test-pq-\(UUID().uuidString)")),
+        requireBiometry: false)
 }
 
 /// Audit log in a temp file. AgentServer defaults to the user's real

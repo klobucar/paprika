@@ -34,15 +34,87 @@ private func currentExecutablePath() -> String {
 }
 
 struct Generate: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Create a key",
+        discussion: """
+            By default the key is ECDSA P-384, created inside the Secure Enclave.
+            It never leaves the enclave.
+
+              --curve p256   use P-256 instead, for servers or Macs that can't
+                             use P-384
+              --pq           create a post-quantum ssh-mldsa44-ed25519 key.
+                             This is a software key wrapped by the enclave,
+                             not an enclave key; read the warning it prints.
+            """
+    )
+
     @Argument(help: "Name of the key")
     var name: String
+
+    @Option(name: .long, help: "Secure Enclave curve: p384 (default) or p256")
+    var curve: String?
+
+    @Flag(name: .customLong("pq"), help: "Create a post-quantum ssh-mldsa44-ed25519 key (software key, enclave-wrapped)")
+    var postQuantum: Bool = false
+
+    /// The curve named by --curve, or P-384 if the option wasn't given.
+    private func selectedCurve() throws -> ECCurve {
+        guard let curve else { return .p384 }
+        let normalized = curve.lowercased().replacingOccurrences(of: "-", with: "")
+        if let known = ECCurve(rawValue: normalized) { return known }
+        if normalized == "p224" {
+            throw ValidationError("""
+                P-224 isn't available: the Secure Enclave can't create P-224 keys \
+                and SSH has no P-224 key type. Use p256 or p384.
+                """)
+        }
+        throw ValidationError("unknown curve '\(curve)'; use p384 or p256")
+    }
+
+    func validate() throws {
+        _ = try selectedCurve()
+        if postQuantum && curve != nil {
+            throw ValidationError("--pq and --curve can't be combined: a post-quantum key has no curve option")
+        }
+    }
 
     func run() throws {
         try CodeSignatureCheck.requireTeamIdentifier()
         let keyManager = KeyManager()
-        _ = try keyManager.generateKey(name: name)
-        print("Key '\(name)' generated successfully.")
+
+        if postQuantum {
+            try keyManager.generatePostQuantumKey(name: name)
+            print("Key '\(name)' generated successfully (\(MLDSA44Ed25519.sshKeyType)).")
+            warn("""
+
+                warning: '\(name)' is a software key, not a Secure Enclave key.
+                  The Secure Enclave can't run ML-DSA-44 or Ed25519. This key is stored
+                  encrypted to an enclave key and still needs Touch ID for every
+                  signature, but each time it signs, its private half is decrypted
+                  into the agent's memory. Malware that can read the agent's memory at
+                  that moment could copy the key. Paprika's P-384 and P-256 keys can't
+                  be copied this way.
+                  Servers and verifiers need OpenSSH 10.6 or later.
+                """)
+            return
+        }
+
+        let curve = try selectedCurve()
+        _ = try keyManager.generateKey(name: name, curve: curve)
+        print("Key '\(name)' generated successfully (\(curve.sshKeyType)).")
+        if curve == .p256 {
+            warn("""
+
+                note: the NSA's December 2026 advisory lists elliptic curves other than
+                  P-384 and P-521 for replacement. Use P-256 only where P-384 isn't accepted.
+                """)
+        }
     }
+}
+
+/// Print to standard error, so warnings don't end up in piped output.
+private func warn(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
 struct Delete: ParsableCommand {
@@ -239,7 +311,7 @@ struct Status: ParsableCommand {
         print("")
         print("=== keys ===")
         let keyManager = KeyManager()
-        let keyList = (try? keyManager.listKeys()) ?? []
+        let keyList = (try? keyManager.allKeyNames()) ?? []
         if keyList.isEmpty {
             print("  (none) — generate one with: paprika generate <name>")
         } else if !keys {
@@ -247,17 +319,11 @@ struct Status: ParsableCommand {
             print("  (run 'paprika status --keys' to show names and fingerprints)")
         } else {
             for name in keyList {
-                if let key = try? keyManager.getKey(name: name),
-                   let pub = keyManager.getSSHPublicKey(key: key),
-                   let pubData = keyManager.getPublicKeyData(key: key) {
-                    var blob = SSHWriter()
-                    blob.write("ecdsa-sha2-nistp256")
-                    blob.write("nistp256")
-                    blob.write(pubData)
-                    let digest = SHA256.hash(data: blob.data)
-                    let fp = Data(digest).base64EncodedString().replacingOccurrences(of: "=", with: "")
-                    print("  \(name)")
-                    print("    SHA256:\(fp)")
+                if let blob = try? keyManager.publicKeyBlob(name: name),
+                   let pub = SSHKeyFormat.publicKeyLine(blob: blob) {
+                    let software = (try? keyManager.isPostQuantum(name: name)) == true
+                    print("  \(name)\(software ? "  (software post-quantum key, enclave-wrapped)" : "")")
+                    print("    \(SSHKeyFormat.fingerprint(blob: blob))")
                     print("    \(pub.prefix(70))...")
                 } else {
                     print("  \(name)  (inaccessible)")
@@ -376,7 +442,7 @@ struct Uninstall: ParsableCommand {
         }
 
         print("")
-        print("Note: Secure Enclave keys are NOT deleted by uninstall.")
+        print("Note: keys are NOT deleted by uninstall.")
         print("To destroy a key permanently, use:  paprika delete <name>")
     }
 }
@@ -394,7 +460,7 @@ struct Show: ParsableCommand {
         if let name = name {
             printKey(name: name, keyManager: keyManager)
         } else {
-            let keys = try keyManager.listKeys()
+            let keys = try keyManager.allKeyNames()
             if keys.isEmpty {
                 // Do nothing or print message? User request says: "If multiple keys... print list... If only 1 key... automatically print that key's public string"
                 // It also implies if NO keys, what happens? "If <key-name> is omitted: Check the KeyStore."
@@ -412,23 +478,15 @@ struct Show: ParsableCommand {
     
     func printKey(name: String, keyManager: KeyManager) {
         do {
-            guard let key = try keyManager.getKey(name: name) else {
+            guard let blob = try keyManager.publicKeyBlob(name: name) else {
                 print("Key '\(name)' not found.")
                 return
             }
-            
+
             if fingerprint {
-                guard let pubData = keyManager.getPublicKeyData(key: key) else { return }
-                var blobWriter = SSHWriter()
-                blobWriter.write("ecdsa-sha2-nistp256")
-                blobWriter.write("nistp256")
-                blobWriter.write(pubData)
-                
-                let digest = SHA256.hash(data: blobWriter.data)
-                let digestBase64 = Data(digest).base64EncodedString().replacingOccurrences(of: "=", with: "")
-                print("SHA256:\(digestBase64) \(name)")
+                print("\(SSHKeyFormat.fingerprint(blob: blob)) \(name)")
             } else {
-                guard let pubKeyString = keyManager.getSSHPublicKey(key: key) else {
+                guard let pubKeyString = SSHKeyFormat.publicKeyLine(blob: blob) else {
                     print("Failed to get public key string.")
                     return
                 }
@@ -457,7 +515,7 @@ struct GitSetup: ParsableCommand {
 
     func run() throws {
         let keyManager = KeyManager()
-        let keys = try keyManager.listKeys()
+        let keys = try keyManager.allKeyNames()
 
         let selectedName: String
         if let name = name {
@@ -475,8 +533,7 @@ struct GitSetup: ParsableCommand {
             return
         }
 
-        guard let key = try keyManager.getKey(name: selectedName),
-              let pubKeyString = keyManager.getSSHPublicKey(key: key) else {
+        guard let pubKeyString = try keyManager.publicKeyLine(name: selectedName) else {
             print("Could not retrieve key '\(selectedName)'.")
             return
         }
@@ -487,9 +544,8 @@ struct GitSetup: ParsableCommand {
         try runGit(args: gitConfig + ["gpg.format", "ssh"])
         // Modern git treats user.signingkey as a filesystem path unless
         // it's prefixed with key::, in which case the remainder is read
-        // as a literal SSH public key line. Paprika keys live inside the
-        // Secure Enclave and have no on-disk .pub file, so the literal
-        // form is the only one that works.
+        // as a literal SSH public key line. Paprika keys have no on-disk
+        // .pub file, so the literal form is the only one that works.
         try runGit(args: gitConfig + ["user.signingkey", "key::\(pubKeyString)"])
 
         if addToAllowed {

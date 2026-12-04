@@ -10,6 +10,7 @@ public enum KeyManagerError: Error, CustomStringConvertible {
     case unexpectedData
     case signingFailed(String)
     case alreadyExists(String)
+    case unsupportedKey(String)
 
     public var description: String {
         switch self {
@@ -20,22 +21,41 @@ public enum KeyManagerError: Error, CustomStringConvertible {
         case .signingFailed(let why): return "signing failed: \(why)"
         case .alreadyExists(let name):
             return "a key named '\(name)' already exists; delete it first with: paprika delete \(name)"
+        case .unsupportedKey(let why): return "unsupported key: \(why)"
         }
     }
 }
 
 open class KeyManager {
     public static let tagPrefix = "com.paprika.keys."
-    
-    public init() {}
 
-    open func generateKey(name: String) throws -> SecKey {
+    /// Software `ssh-mldsa44-ed25519` keys, wrapped by the enclave. Kept
+    /// apart from the enclave keys because they are a weaker kind of key;
+    /// see `PostQuantumKeyStore`.
+    public let postQuantum: PostQuantumKeyStore
+
+    public init() {
+        self.postQuantum = PostQuantumKeyStore()
+    }
+
+    public init(postQuantum: PostQuantumKeyStore) {
+        self.postQuantum = postQuantum
+    }
+
+    /// Throws if `name` is taken by a key of either kind. Names are shared
+    /// so that a name always means one key.
+    private func requireUnusedName(_ name: String) throws {
         // The keychain doesn't treat the application tag as unique, so a
         // second key with the same name would be stored next to the first:
         // lookups by name return either one, and delete removes both.
-        if try getKey(name: name) != nil {
+        if try getKey(name: name) != nil || postQuantum.contains(name) {
             throw KeyManagerError.alreadyExists(name)
         }
+    }
+
+    /// Create a Secure Enclave key. P-384 unless the caller asks for P-256.
+    open func generateKey(name: String, curve: ECCurve = .p384) throws -> SecKey {
+        try requireUnusedName(name)
         let tag = (Self.tagPrefix + name).data(using: .utf8)!
         
         // biometryCurrentSet (vs. biometryAny) invalidates the key if the
@@ -54,7 +74,7 @@ open class KeyManager {
 
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeySizeInBits as String: 256,
+            kSecAttrKeySizeInBits as String: curve.bits,
             kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
             kSecPrivateKeyAttrs as String: [
                 kSecAttrIsPermanent as String: true,
@@ -66,9 +86,20 @@ open class KeyManager {
         var error: Unmanaged<CFError>?
         guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
             let err = error?.takeRetainedValue()
-            throw KeyManagerError.generationFailed(err?.localizedDescription ?? "Unknown error")
+            var why = err?.localizedDescription ?? "Unknown error"
+            if curve == .p384 {
+                why += " (if this Mac's Secure Enclave has no P-384, use --curve p256)"
+            }
+            throw KeyManagerError.generationFailed(why)
         }
         return key
+    }
+
+    /// Create an `ssh-mldsa44-ed25519` key. Unlike `generateKey`, the
+    /// result is a software key wrapped by the enclave, not an enclave key.
+    open func generatePostQuantumKey(name: String) throws {
+        try requireUnusedName(name)
+        try postQuantum.generate(name: name)
     }
 
     open func deleteKey(name: String) throws {
@@ -83,6 +114,7 @@ open class KeyManager {
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeyManagerError.deletionFailed(status)
         }
+        try postQuantum.delete(name: name)
     }
     
     open func getKey(name: String) throws -> SecKey? {
@@ -133,6 +165,44 @@ open class KeyManager {
             return String(tag.dropFirst(Self.tagPrefix.count))
         }
     }
+
+    /// Every key the agent can offer: enclave keys, then post-quantum keys.
+    open func allKeyNames() throws -> [String] {
+        try listKeys() + postQuantum.names()
+    }
+
+    /// The SSH public key blob for `name`, or nil if there is no such key.
+    open func publicKeyBlob(name: String) throws -> Data? {
+        if let key = try getKey(name: name) {
+            return getPublicKeyData(key: key).flatMap(SSHKeyFormat.ecdsaPublicKeyBlob(point:))
+        }
+        return try postQuantum.publicKey(name: name).map(MLDSA44Ed25519.publicKeyBlob(publicKey:))
+    }
+
+    /// "keytype base64" for `name`, as used in authorized_keys.
+    public func publicKeyLine(name: String) throws -> String? {
+        try publicKeyBlob(name: name).flatMap(SSHKeyFormat.publicKeyLine(blob:))
+    }
+
+    /// True if `name` is a software post-quantum key rather than an
+    /// enclave key.
+    public func isPostQuantum(name: String) throws -> Bool {
+        try getKey(name: name) == nil && postQuantum.contains(name)
+    }
+
+    /// Sign `data` and return the SSH signature blob for the key's type.
+    open func sshSignature(data: Data, keyName: String, reason: String) throws -> Data {
+        if let key = try getKey(name: keyName) {
+            guard let point = getPublicKeyData(key: key), let curve = ECCurve(publicPoint: point) else {
+                throw KeyManagerError.unsupportedKey("'\(keyName)' is not on a curve Paprika supports")
+            }
+            let der = try sign(data: data, keyName: keyName, reason: reason)
+            return try SSHKeyFormat.ecdsaSignatureBlob(curve: curve, der: der)
+        }
+        let signature = try postQuantum.sign(
+            data: data, name: keyName, reason: reason + " (software post-quantum key)")
+        return MLDSA44Ed25519.signatureBlob(signature: signature)
+    }
     
     open func sign(data: Data, keyName: String, reason: String = "Paprika: authorize SSH signing") throws -> Data {
         let tag = (Self.tagPrefix + keyName).data(using: .utf8)!
@@ -159,8 +229,13 @@ open class KeyManager {
         }
         let key = item as! SecKey
 
+        let attributes = SecKeyCopyAttributes(key) as? [String: Any]
+        guard let bits = attributes?[kSecAttrKeySizeInBits as String] as? Int, let curve = ECCurve(bits: bits) else {
+            throw KeyManagerError.unsupportedKey("'\(keyName)' is not on a curve Paprika supports")
+        }
+
         var error: Unmanaged<CFError>?
-        guard let signature = SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, data as CFData, &error) else {
+        guard let signature = SecKeyCreateSignature(key, curve.signatureAlgorithm, data as CFData, &error) else {
             throw KeyManagerError.signingFailed(error?.takeRetainedValue().localizedDescription ?? "Unknown error")
         }
         return signature as Data
@@ -174,13 +249,8 @@ open class KeyManager {
     }
 
     open func getSSHPublicKey(key: SecKey) -> String? {
-        guard let pubKeyData = getPublicKeyData(key: key) else { return nil }
-        
-        var blobWriter = SSHWriter()
-        blobWriter.write("ecdsa-sha2-nistp256")
-        blobWriter.write("nistp256")
-        blobWriter.write(pubKeyData)
-        
-        return "ecdsa-sha2-nistp256 \(blobWriter.data.base64EncodedString())"
+        guard let pubKeyData = getPublicKeyData(key: key),
+              let blob = SSHKeyFormat.ecdsaPublicKeyBlob(point: pubKeyData) else { return nil }
+        return SSHKeyFormat.publicKeyLine(blob: blob)
     }
 }
