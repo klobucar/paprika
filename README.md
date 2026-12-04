@@ -84,6 +84,22 @@ P-384 is the default because the NSA's December 2026 advisory lists elliptic cur
 
 There is no P-224 or P-521 option. The enclave can't create either, and SSH has no P-224 key type.
 
+What the Secure Enclave can hold, as of macOS 27:
+
+| Algorithm | In enclave | SSH / Git |
+|---|---|---|
+| P-256 | yes | yes |
+| P-384 | yes | yes |
+| P-224 | no | no |
+| P-521 | no | yes |
+| Ed25519 | no | yes |
+| RSA | no | yes |
+| ML-DSA-44 | no | yes (hybrid) |
+| ML-DSA-65 | yes | no |
+| ML-DSA-87 | yes | no |
+| ML-KEM-768 | yes | n/a |
+| ML-KEM-1024 | yes | n/a |
+
 `paprika delete github` permanently deletes the key. Make sure you still have another way into any account or server that uses it. To stop the background agent and remove its launchd entry while keeping your keys, use `paprika uninstall`.
 
 ### Sign Git commits
