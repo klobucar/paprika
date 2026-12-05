@@ -14,9 +14,17 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.7.1"),
     ],
     targets: [
+        // ML-DSA-44 for ssh-mldsa44-ed25519 keys: mldsa-native, a git
+        // submodule pinned to a release (see Sources/CMLDSA44/VENDORED.md),
+        // compiled as one unit by paprika_mldsa44.c.
+        .target(
+            name: "CMLDSA44",
+            exclude: ["mldsa-native", "VENDORED.md", "paprika_mldsa44_config.h"],
+            cSettings: [.headerSearchPath(".")]
+        ),
         .target(
             name: "PaprikaCore",
-            dependencies: []
+            dependencies: ["CMLDSA44"]
         ),
         .executableTarget(
             name: "paprika",

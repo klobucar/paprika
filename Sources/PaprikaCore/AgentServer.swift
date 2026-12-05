@@ -326,7 +326,7 @@ public class AgentServer {
     // MARK: - Handlers
 
     private func handleRequestIdentities(connection: NWConnection) throws {
-        let keys = try keyManager.listKeys()
+        let keys = try keyManager.allKeyNames()
         var writer = SSHWriter()
         writer.write(UInt8(12)) // SSH2_AGENT_IDENTITIES_ANSWER
 
@@ -334,17 +334,9 @@ public class AgentServer {
         var validKeyCount: UInt32 = 0
 
         for name in keys {
-            if let key = try? keyManager.getKey(name: name),
-               let pubKeyData = keyManager.getPublicKeyData(key: key) {
-
-                // Construct Public Key Blob
-                var blobWriter = SSHWriter()
-                blobWriter.write("ecdsa-sha2-nistp256")
-                blobWriter.write("nistp256")
-                blobWriter.write(pubKeyData)
-
+            if let blob = try? keyManager.publicKeyBlob(name: name) {
                 var idWriter = SSHWriter()
-                idWriter.write(blobWriter.data)
+                idWriter.write(blob)
                 idWriter.write(name)
 
                 identitiesBuffer.append(idWriter.data)
@@ -379,31 +371,14 @@ public class AgentServer {
 
         let keys: [String]
         do {
-            keys = try keyManager.listKeys()
+            keys = try keyManager.allKeyNames()
         } catch {
             logger.error("listKeys failed: \(error.localizedDescription, privacy: .public)")
             sendFailure(connection: connection)
             return
         }
 
-        var foundKeyName: String? = nil
-        for name in keys {
-            if let key = try? keyManager.getKey(name: name),
-               let pubKeyData = keyManager.getPublicKeyData(key: key) {
-
-                var blobWriter = SSHWriter()
-                blobWriter.write("ecdsa-sha2-nistp256")
-                blobWriter.write("nistp256")
-                blobWriter.write(pubKeyData)
-
-                if blobWriter.data == keyBlob {
-                    foundKeyName = name
-                    break
-                }
-            }
-        }
-
-        guard let keyName = foundKeyName else {
+        guard let keyName = keys.first(where: { (try? keyManager.publicKeyBlob(name: $0)) == keyBlob }) else {
             sendFailure(connection: connection)
             return
         }
@@ -411,9 +386,14 @@ public class AgentServer {
         let reason = AgentServer.signContextDescription(for: dataToSign)
         logger.info("signing: \(reason, privacy: .public) with key \(keyName, privacy: .public)")
 
+        if (try? keyManager.isPostQuantum(name: keyName)) == true {
+            logger.warning("key \(keyName, privacy: .public) is a software post-quantum key: its private key is held in agent memory while signing")
+        }
+
+        // The SSH signature blob for the key's own type.
         let signature: Data
         do {
-            signature = try keyManager.sign(data: dataToSign, keyName: keyName, reason: reason)
+            signature = try keyManager.sshSignature(data: dataToSign, keyName: keyName, reason: reason)
         } catch {
             logger.error("signing error: \(error.localizedDescription, privacy: .public)")
             sendFailure(connection: connection)
@@ -424,26 +404,9 @@ public class AgentServer {
         // and we don't want to record "something tried to sign X."
         auditLog.record(keyName: keyName, data: dataToSign, context: reason)
 
-        guard let ecdsaSig = try? P256.Signing.ECDSASignature(derRepresentation: signature) else {
-            logger.error("failed to parse ECDSA signature")
-            sendFailure(connection: connection)
-            return
-        }
-        let raw = ecdsaSig.rawRepresentation
-        let r = raw.subdata(in: 0..<32)
-        let s = raw.subdata(in: 32..<64)
-
-        var innerWriter = SSHWriter()
-        AgentServer.writeMpint(r, to: &innerWriter)
-        AgentServer.writeMpint(s, to: &innerWriter)
-
-        var sigWriter = SSHWriter()
-        sigWriter.write("ecdsa-sha2-nistp256")
-        sigWriter.write(innerWriter.data)
-
         var responseWriter = SSHWriter()
         responseWriter.write(UInt8(14)) // SSH2_AGENT_SIGN_RESPONSE
-        responseWriter.write(sigWriter.data)
+        responseWriter.write(signature)
 
         send(payload: responseWriter.data, connection: connection)
     }

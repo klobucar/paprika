@@ -21,6 +21,9 @@ jobs:
         # the SHA and the trailing version comment when new releases
         # happen. See .github/dependabot.yml.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # mldsa-native is a submodule; the build fails without it.
+          submodules: true
 
       - name: Show Swift version
         run: swift --version
