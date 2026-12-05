@@ -8,7 +8,19 @@ import Darwin
 @main
 struct Paprika: ParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Secure Enclave SSH Agent",
+        abstract: "An SSH agent that keeps your keys in the Secure Enclave and asks for Touch ID to sign",
+        discussion: """
+            To get started:
+
+              paprika generate github        create a key
+              paprika show github            print its public key, to add to a
+                                             server or Git host
+              paprika install                start the agent at login
+
+            Then point SSH at the agent in your shell startup file:
+
+              export SSH_AUTH_SOCK="$HOME/.paprika/agent.sock"
+            """,
         subcommands: [Generate.self, Delete.self, Serve.self, Install.self, Uninstall.self, Status.self, Show.self, GitSetup.self]
     )
 }
@@ -38,23 +50,22 @@ struct Generate: ParsableCommand {
         abstract: "Create a key",
         discussion: """
             By default the key is ECDSA P-384, created inside the Secure Enclave.
-            It never leaves the enclave.
+            It never leaves the enclave and can't be backed up.
 
-              --curve p256   use P-256 instead, for servers or Macs that can't
-                             use P-384
-              --pq           create a post-quantum ssh-mldsa44-ed25519 key.
-                             This is a software key wrapped by the enclave,
-                             not an enclave key; read the warning it prints.
+            If this Mac's Secure Enclave can't create P-384 keys, generate offers
+            a P-256 enclave key instead. It asks first when run in a terminal and
+            fails when run from a script. It never creates a software key unless
+            you pass --pq.
             """
     )
 
-    @Argument(help: "Name of the key")
+    @Argument(help: "Name for the new key, for example 'github'")
     var name: String
 
-    @Option(name: .long, help: "Secure Enclave curve: p384 (default) or p256")
+    @Option(name: .long, help: "Secure Enclave curve: p384 (default), or p256 for servers or Macs that can't use P-384")
     var curve: String?
 
-    @Flag(name: .customLong("pq"), help: "Create a post-quantum ssh-mldsa44-ed25519 key (software key, enclave-wrapped)")
+    @Flag(name: .customLong("pq"), help: "Create a post-quantum ssh-mldsa44-ed25519 key. This is a software key wrapped by the enclave, not an enclave key; read the warning it prints")
     var postQuantum: Bool = false
 
     /// The curve named by --curve, or P-384 if the option wasn't given.
@@ -99,8 +110,32 @@ struct Generate: ParsableCommand {
             return
         }
 
-        let curve = try selectedCurve()
-        _ = try keyManager.generateKey(name: name, curve: curve)
+        var curve = try selectedCurve()
+        do {
+            _ = try keyManager.generateKey(name: name, curve: curve)
+        } catch KeyManagerError.curveUnavailable(.p384) {
+            // Only ever fall back to another enclave curve, and only with
+            // the user's say-so.
+            guard isatty(STDIN_FILENO) != 0, isatty(STDERR_FILENO) != 0 else {
+                throw RuntimeError("""
+                    this Mac's Secure Enclave can't create P-384 keys. No key was created.
+                    To create a P-256 Secure Enclave key instead, run:
+                      paprika generate \(name) --curve p256
+                    """)
+            }
+            warn("""
+                This Mac's Secure Enclave can't create P-384 keys.
+                Paprika can create a P-256 key instead. It is still a Secure Enclave key,
+                but the NSA's December 2026 advisory lists P-256 for replacement.
+                """)
+            FileHandle.standardError.write(Data("Create a P-256 key instead? [y/N] ".utf8))
+            let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+            guard answer == "y" || answer == "yes" else {
+                throw RuntimeError("no key was created")
+            }
+            curve = .p256
+            _ = try keyManager.generateKey(name: name, curve: curve)
+        }
         print("Key '\(name)' generated successfully (\(curve.sshKeyType)).")
         if curve == .p256 {
             warn("""
@@ -118,7 +153,16 @@ private func warn(_ message: String) {
 }
 
 struct Delete: ParsableCommand {
-    @Argument(help: "Name of the key")
+    static let configuration = CommandConfiguration(
+        abstract: "Permanently delete a key",
+        discussion: """
+            The key is deleted at once, without asking, and can't be recovered.
+            Before you delete it, make sure you have another way into every
+            account and server that uses it.
+            """
+    )
+
+    @Argument(help: "Name of the key to delete")
     var name: String
 
     func run() throws {
@@ -130,6 +174,14 @@ struct Delete: ParsableCommand {
 }
 
 struct Serve: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Run the agent in the foreground",
+        discussion: """
+            After 'paprika install', launchd runs this for you at login. Run it
+            yourself only to try Paprika out or to debug the agent.
+            """
+    )
+
     func run() throws {
         try CodeSignatureCheck.requireTeamIdentifier()
 
@@ -187,6 +239,15 @@ struct Serve: ParsableCommand {
 }
 
 struct Install: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Set the agent up to start at login",
+        discussion: """
+            Writes a launchd entry that runs 'paprika serve' from the binary's
+            current location, then prints the launchctl command that loads it.
+            If you move the app later, run install again.
+            """
+    )
+
     func run() throws {
         let label = LaunchAgent.label
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -234,25 +295,18 @@ struct Install: ParsableCommand {
 
 struct Status: ParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Show paprika agent, socket, key, and audit log state",
+        abstract: "Show the state of the agent, socket, keys, and audit log",
         discussion: """
-            By default, status output is safe to paste into a bug report or a
-            shared Slack thread: counts and system state only, no identifying
-            details.
-
-            Opt in to sensitive sections explicitly:
-
-              --keys     show key names, fingerprints, and public keys
-              --audit    show recent audit log entries (time + context of
-                         signing operations — reveals who/what you signed for)
-              --tail N   with --audit, limit to N most recent entries (default 5)
+            With no options, the output is safe to paste into a bug report: it
+            has counts and system state only. --keys and --audit add details
+            that identify you.
             """
     )
 
     @Flag(name: .shortAndLong, help: "Show key names, fingerprints, and public keys")
     var keys: Bool = false
 
-    @Flag(name: .shortAndLong, help: "Show recent audit log entries")
+    @Flag(name: .shortAndLong, help: "Show recent audit log entries. These reveal usernames, hostnames, and signing times")
     var audit: Bool = false
 
     @Option(name: .long, help: "With --audit, number of recent entries to show")
@@ -318,6 +372,7 @@ struct Status: ParsableCommand {
             print("  \(keyList.count) key\(keyList.count == 1 ? "" : "s") present")
             print("  (run 'paprika status --keys' to show names and fingerprints)")
         } else {
+            let p384Missing = KeyManager.enclaveLacks(.p384)
             for name in keyList {
                 if let blob = try? keyManager.publicKeyBlob(name: name),
                    let pub = SSHKeyFormat.publicKeyLine(blob: blob) {
@@ -325,6 +380,10 @@ struct Status: ParsableCommand {
                     print("  \(name)\(software ? "  (software post-quantum key, enclave-wrapped)" : "")")
                     print("    \(SSHKeyFormat.fingerprint(blob: blob))")
                     print("    \(pub.prefix(70))...")
+                    if pub.hasPrefix(ECCurve.p384.sshKeyType + " "), p384Missing {
+                        print("    warning: this Mac's Secure Enclave no longer supports P-384, so this")
+                        print("    key can't sign. Create a new key and register its public key.")
+                    }
                 } else {
                     print("  \(name)  (inaccessible)")
                 }
@@ -409,7 +468,8 @@ struct Status: ParsableCommand {
 
 struct Uninstall: ParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Stop the launchd agent and remove its plist"
+        abstract: "Stop the agent and remove its launchd entry",
+        discussion: "Your keys are kept. To delete a key, use 'paprika delete'."
     )
 
     func run() throws {
@@ -442,75 +502,78 @@ struct Uninstall: ParsableCommand {
         }
 
         print("")
-        print("Note: keys are NOT deleted by uninstall.")
-        print("To destroy a key permanently, use:  paprika delete <name>")
+        print("Your keys are kept. To delete one, use: paprika delete <name>")
     }
 }
 
 struct Show: ParsableCommand {
-    @Argument(help: "Name of the key (optional)")
+    static let configuration = CommandConfiguration(
+        abstract: "Print a public key or its fingerprint",
+        discussion: """
+            The output is one line you can paste into a Git host's SSH key
+            settings or a server's ~/.ssh/authorized_keys. With no name, show
+            prints your key if you have only one, or lists the key names if
+            you have several.
+            """
+    )
+
+    @Argument(help: "Name of the key")
     var name: String?
     
-    @Flag(name: .shortAndLong, help: "Show SHA256 fingerprint")
+    @Flag(name: .shortAndLong, help: "Print the key's SHA-256 fingerprint instead of the key")
     var fingerprint: Bool = false
     
     func run() throws {
         let keyManager = KeyManager()
         
         if let name = name {
-            printKey(name: name, keyManager: keyManager)
-        } else {
-            let keys = try keyManager.allKeyNames()
-            if keys.isEmpty {
-                // Do nothing or print message? User request says: "If multiple keys... print list... If only 1 key... automatically print that key's public string"
-                // It also implies if NO keys, what happens? "If <key-name> is omitted: Check the KeyStore."
-                // I'll print nothing if empty to be clean, or "No keys".
-                print("No keys found.")
-            } else if keys.count == 1 {
-                printKey(name: keys[0], keyManager: keyManager)
-            } else {
-                for keyName in keys {
-                    print(keyName)
-                }
-            }
+            try printKey(name: name, keyManager: keyManager)
+            return
+        }
+        let keys = try keyManager.allKeyNames()
+        switch keys.count {
+        case 0:
+            throw RuntimeError("no keys found. Create one with: paprika generate <name>")
+        case 1:
+            try printKey(name: keys[0], keyManager: keyManager)
+        default:
+            keys.forEach { print($0) }
         }
     }
-    
-    func printKey(name: String, keyManager: KeyManager) {
-        do {
-            guard let blob = try keyManager.publicKeyBlob(name: name) else {
-                print("Key '\(name)' not found.")
-                return
-            }
 
-            if fingerprint {
-                print("\(SSHKeyFormat.fingerprint(blob: blob)) \(name)")
-            } else {
-                guard let pubKeyString = SSHKeyFormat.publicKeyLine(blob: blob) else {
-                    print("Failed to get public key string.")
-                    return
-                }
-                print("\(pubKeyString) \(name)")
-            }
-        } catch {
-            print("Error retrieving key: \(error)")
+    func printKey(name: String, keyManager: KeyManager) throws {
+        guard let blob = try keyManager.publicKeyBlob(name: name) else {
+            throw RuntimeError("key '\(name)' not found. List your keys with: paprika show")
         }
+        if fingerprint {
+            print("\(SSHKeyFormat.fingerprint(blob: blob)) \(name)")
+            return
+        }
+        guard let line = SSHKeyFormat.publicKeyLine(blob: blob) else {
+            throw RuntimeError("the public key for '\(name)' could not be read")
+        }
+        print("\(line) \(name)")
     }
 }
 
 struct GitSetup: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "git-setup",
-        abstract: "Configure Git to use Paprika for commit signing"
+        abstract: "Configure Git to sign commits with a Paprika key",
+        discussion: """
+            Sets gpg.format to ssh and user.signingkey to the key, in this
+            repository unless you pass --global. It doesn't turn signing on for
+            every commit; use 'git commit -S', or set commit.gpgsign yourself.
+            """
     )
 
-    @Argument(help: "Name of the key to use (optional if only one exists)")
+    @Argument(help: "Name of the key to use. Optional if you have only one key")
     var name: String?
 
-    @Flag(name: .shortAndLong, help: "Configure Git globally")
+    @Flag(name: .shortAndLong, help: "Change your global Git settings instead of this repository's")
     var global: Bool = false
 
-    @Flag(name: .long, help: "Add key to ~/.ssh/allowed_signers")
+    @Flag(name: .long, help: "Also add the key to Git's allowed signers file, so 'git log --show-signature' can verify your commits")
     var addToAllowed: Bool = false
 
     func run() throws {
@@ -523,19 +586,16 @@ struct GitSetup: ParsableCommand {
         } else if keys.count == 1 {
             selectedName = keys[0]
         } else if keys.isEmpty {
-            print("No keys found. Generate one first with 'paprika generate <name>'.")
-            return
+            throw RuntimeError("no keys found. Create one with: paprika generate <name>")
         } else {
-            print("Multiple keys found. Please specify which one to use:")
-            for k in keys {
-                print("  \(k)")
-            }
-            return
+            throw RuntimeError("""
+                you have several keys. Name the one to use: paprika git-setup <name>
+                \(keys.map { "  " + $0 }.joined(separator: "\n"))
+                """)
         }
 
         guard let pubKeyString = try keyManager.publicKeyLine(name: selectedName) else {
-            print("Could not retrieve key '\(selectedName)'.")
-            return
+            throw RuntimeError("key '\(selectedName)' not found. List your keys with: paprika show")
         }
 
         let gitConfig = ["config"] + (global ? ["--global"] : [])
@@ -552,15 +612,10 @@ struct GitSetup: ParsableCommand {
             try setupAllowedSigners(pubKeyString: pubKeyString)
         }
 
-        print("\n✅ Git configured to use key '\(selectedName)' for signing.")
-        if global {
-            print("Scope: Global")
-        } else {
-            print("Scope: Local repository")
-        }
+        print("\nGit will sign with key '\(selectedName)' \(global ? "in all repositories" : "in this repository").")
         
         let socketPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".paprika/agent.sock").path
-        print("\nReminder: Ensure your SSH_AUTH_SOCK is set in your shell profile:")
+        print("\nSigning needs this line in your shell startup file:")
         print("export SSH_AUTH_SOCK=\"\(socketPath)\"")
     }
 

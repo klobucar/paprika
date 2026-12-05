@@ -11,6 +11,8 @@ public enum KeyManagerError: Error, CustomStringConvertible {
     case signingFailed(String)
     case alreadyExists(String)
     case unsupportedKey(String)
+    /// The Secure Enclave on this Mac can't create keys on this curve.
+    case curveUnavailable(ECCurve)
 
     public var description: String {
         switch self {
@@ -22,6 +24,8 @@ public enum KeyManagerError: Error, CustomStringConvertible {
         case .alreadyExists(let name):
             return "a key named '\(name)' already exists; delete it first with: paprika delete \(name)"
         case .unsupportedKey(let why): return "unsupported key: \(why)"
+        case .curveUnavailable(let curve):
+            return "this Mac's Secure Enclave can't create \(curve.displayName) keys"
         }
     }
 }
@@ -85,14 +89,37 @@ open class KeyManager {
 
         var error: Unmanaged<CFError>?
         guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
-            let err = error?.takeRetainedValue()
-            var why = err?.localizedDescription ?? "Unknown error"
-            if curve == .p384 {
-                why += " (if this Mac's Secure Enclave has no P-384, use --curve p256)"
+            let why = error?.takeRetainedValue().localizedDescription ?? "Unknown error"
+            // Blame the curve only when it is the curve: the enclave works
+            // for P-256 but not for this one.
+            if curve != .p256, Self.enclaveLacks(curve) {
+                throw KeyManagerError.curveUnavailable(curve)
             }
             throw KeyManagerError.generationFailed(why)
         }
         return key
+    }
+
+    /// True if the Secure Enclave can create a key on `curve`. Makes a
+    /// throwaway key that is never stored and needs no Touch ID.
+    public static func enclaveSupports(_ curve: ECCurve) -> Bool {
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: curve.bits,
+            kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
+            kSecPrivateKeyAttrs as String: [kSecAttrIsPermanent as String: false],
+        ]
+        var error: Unmanaged<CFError>?
+        let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error)
+        error?.release()
+        return key != nil
+    }
+
+    /// True if the enclave works (it can make a P-256 key) but can't make
+    /// a key on `curve`. False when the enclave is unusable altogether,
+    /// since then the curve isn't the problem.
+    public static func enclaveLacks(_ curve: ECCurve) -> Bool {
+        enclaveSupports(.p256) && !enclaveSupports(curve)
     }
 
     /// Create an `ssh-mldsa44-ed25519` key. Unlike `generateKey`, the
@@ -236,7 +263,21 @@ open class KeyManager {
 
         var error: Unmanaged<CFError>?
         guard let signature = SecKeyCreateSignature(key, curve.signatureAlgorithm, data as CFData, &error) else {
-            throw KeyManagerError.signingFailed(error?.takeRetainedValue().localizedDescription ?? "Unknown error")
+            let failure = error?.takeRetainedValue()
+            let why = failure?.localizedDescription ?? "Unknown error"
+            // A cancelled or failed Touch ID prompt says nothing about the
+            // curve. Anything else on a non-P-256 key might be the enclave
+            // no longer supporting that curve, which no retry will fix.
+            let declined = failure.map { CFErrorGetDomain($0) as String == LAError.errorDomain } ?? false
+            if !declined, curve != .p256, Self.enclaveLacks(curve) {
+                throw KeyManagerError.signingFailed("""
+                    this Mac's Secure Enclave no longer supports \(curve.displayName), so key \
+                    '\(keyName)' can't sign. It can't be recovered or converted. Create a new \
+                    key with 'paprika generate <name> --curve p256' and register its public key \
+                    wherever '\(keyName)' was used. (\(why))
+                    """)
+            }
+            throw KeyManagerError.signingFailed(why)
         }
         return signature as Data
     }
