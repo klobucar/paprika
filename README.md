@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/paprika.png" width="480" alt="Paprika SSH Agent">
+  <img src="assets/social-banner.jpg" width="720" alt="Paprika — SSH agent for macOS">
 </p>
 
 <p align="center">
