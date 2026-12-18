@@ -158,6 +158,7 @@ struct ApprovalView: View {
                 .keyboardShortcut(.cancelAction)
                 .controlSize(.large)
             Spacer(minLength: 12)
+                .background { KeepDrawing().frame(width: 1, height: 1).accessibilityHidden(true) }
             Text(verbatim: "Authorize with ") + Text(verbatim: "Touch ID").fontWeight(.semibold)
             HostedView(view: glyph)
                 .frame(width: 32, height: 32)
@@ -172,4 +173,49 @@ private struct HostedView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView { view }
     func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+/// Keeps the window being drawn.
+///
+/// The Touch ID view only counts itself as visible while the window
+/// server has lately drawn it, and a window in which nothing moves stops
+/// being drawn. About a second in, the view decides it is covered, pauses
+/// Touch ID and dims; the dimming is itself a redraw, so it carries on,
+/// and does the same again a second later for as long as the window is
+/// up. A window with a text cursor in it never sees this. This one has
+/// nothing that moves, so it gets a single point, too faint to see, that
+/// never stops pulsing. Covering the view for real is still noticed.
+private struct KeepDrawing: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { PulsingPoint() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+private final class PulsingPoint: NSView {
+    private static let pulse = "pulse"
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let point = CALayer()
+        point.backgroundColor = NSColor.labelColor.withAlphaComponent(0.02).cgColor
+        layer = point
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not decoded") }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        layer?.removeAnimation(forKey: Self.pulse)
+        guard window != nil else { return }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 1.0
+        pulse.toValue = 0.5
+        pulse.duration = 0.5
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        // A few frames a second are plenty.
+        pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 2, maximum: 10, preferred: 5)
+        layer?.add(pulse, forKey: Self.pulse)
+    }
 }
