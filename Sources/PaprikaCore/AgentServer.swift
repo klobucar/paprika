@@ -160,7 +160,7 @@ public class AgentServer {
         source.setCancelHandler { close(fd) }
         acceptQueue.sync { acceptSource = source }
         source.resume()
-        logger.info("agent listening on \(self.socketPath, privacy: .public)")
+        logger.info("agent \(BuildVersion.current, privacy: .public) listening on \(self.socketPath, privacy: .public)")
     }
 
     /// Stop accepting and drop every client. `paprika serve` just exits;
