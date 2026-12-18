@@ -115,6 +115,8 @@ Forward your agent only to hosts you trust. A privileged process on the remote h
 
 `paprika status` shows the signing identity, launchd entry, socket, and key count. Use `paprika status --keys` for key names and fingerprints or `paprika status --audit --tail 10` for recent signing activity. Audit entries can include usernames, hostnames, and signing times.
 
+`paprika --version` prints which build you're running. Releases aren't numbered yet, so that's `dev-` and the commit it was built from, such as `dev-0af2ed3`, with `-dirty` when it was built with uncommitted changes.
+
 Daemon messages go to the macOS unified log.
 
 ```sh
