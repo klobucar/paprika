@@ -1,7 +1,6 @@
 import Foundation
-import Network
-import CryptoKit
-import Security
+import Darwin
+import LocalAuthentication
 import os
 
 // All daemon diagnostics flow through the macOS unified log system.
@@ -15,7 +14,7 @@ private let logger = Logger(subsystem: "com.paprika.agent", category: "server")
 public class AgentServer {
     // SSH agent protocol caps messages around 256 KB. Anything larger is
     // spec-violating and, left unbounded, lets a local client force the
-    // network stack to buffer gigabytes before delivery — a trivial DoS.
+    // agent to buffer gigabytes before a message is complete — a trivial DoS.
     public static let maxMessageLength: UInt32 = 256 * 1024
 
     /// Most clients connected at once. launchd gives agents a soft
@@ -38,33 +37,57 @@ public class AgentServer {
     /// after this long, so it can't hold a connection slot forever.
     static let partialMessageTimeout: TimeInterval = 10
 
+    /// A client that stops reading its replies, so that its socket buffer
+    /// fills, is dropped after this long instead of being buffered for.
+    static let replyTimeout: TimeInterval = 10
+
     public let socketPath: String
     public let keyManager: KeyManager
-    public var listener: NWListener?
 
     // Sign operations run on a dedicated serial queue so concurrent
-    // client connections cannot interleave Touch ID dialogs. Without
+    // client connections cannot interleave Touch ID prompts. Without
     // this, two clients racing to sign at the same moment would produce
-    // two overlapping system prompts and the user would have no way to
-    // tell which one they're approving. All signing goes through here.
+    // two overlapping prompts and the user would have no way to tell
+    // which one they're approving. All signing goes through here.
     private let signQueue = DispatchQueue(label: "com.paprika.agent.sign")
 
     /// Append-only audit log, ~/Library/Logs/paprika/signatures.log by
     /// default. Records every successful sign.
     private let auditLog: AuditLog
 
+    /// Shows each sign request in its own window. Nil leaves the asking
+    /// to the system Touch ID dialog.
+    private let approver: SignApprover?
+
+    /// The listening socket is plain POSIX rather than Network.framework,
+    /// which keeps the descriptor to itself: naming the process that asked
+    /// to sign needs getsockopt(LOCAL_PEERPID) on each connection.
+    /// Connections are accepted, and stop() runs, on this queue.
+    private let acceptQueue = DispatchQueue(label: "com.paprika.agent.accept")
+    private var acceptSource: DispatchSourceRead?            // acceptQueue only
+
     private let lock = NSLock()
     private var clients: [ObjectIdentifier: Client] = [:]  // guarded by lock
     private var pendingSigns = 0                            // guarded by lock
 
     /// One connected agent client.
-    private final class Client {
-        let connection: NWConnection
-        /// Network callbacks and message framing.
+    ///
+    /// The socket is read by a dispatch source on `io` and written only
+    /// from `work`. It is closed only on `work`, after the read source is
+    /// cancelled, so no reply can ever land on a recycled descriptor.
+    /// Each field is confined to one queue or guarded by the server lock,
+    /// as noted.
+    private final class Client: @unchecked Sendable {
+        let fd: Int32
+        /// The process that connected, read once at accept.
+        let peerPID: pid_t?
+        /// Reads and message framing.
         let io = DispatchQueue(label: "com.paprika.agent.client.io")
         /// Requests run here one at a time, so replies go out in request
         /// order even while a sign is waiting on Touch ID.
         let work = DispatchQueue(label: "com.paprika.agent.client.work")
+        var reader: DispatchSourceRead?  // io queue only
+        var closed = false            // work queue only
         var buffer = Data()           // io queue only
         var partialSince: Date?       // io queue only
         var lastActivity = Date()     // guarded by server lock
@@ -73,7 +96,10 @@ public class AgentServer {
         /// nobody is waiting for those Touch ID prompts any more.
         var gone = false              // guarded by server lock
 
-        init(_ connection: NWConnection) { self.connection = connection }
+        init(fd: Int32, peerPID: pid_t?) {
+            self.fd = fd
+            self.peerPID = peerPID
+        }
     }
 
     enum FrameError: Error, CustomStringConvertible {
@@ -85,50 +111,121 @@ public class AgentServer {
         }
     }
 
-    public init(socketPath: String, keyManager: KeyManager, auditLog: AuditLog = .default()) {
+    public init(socketPath: String, keyManager: KeyManager, auditLog: AuditLog = .default(),
+                approver: SignApprover? = nil) {
         self.socketPath = socketPath
         self.keyManager = keyManager
         self.auditLog = auditLog
+        self.approver = approver
     }
 
     public func start() throws {
         unlink(socketPath)
 
-        // Configure for Unix Socket using TCP parameters (Stream)
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = NWEndpoint.unix(path: socketPath)
+        var addr = sockaddr_un()
+        let path = Array(socketPath.utf8)
+        guard path.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+            throw POSIXError(.ENAMETOOLONG)
+        }
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: path) }
 
-        listener = try NWListener(using: parameters)
-
-        listener?.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                // Restrict the socket to owner-only. File system permissions
-                // are our peer-auth fence: only the process owner can
-                // connect(2) to a 0600 Unix socket.
-                if chmod(self.socketPath, 0o600) != 0 {
-                    let err = String(cString: strerror(errno))
-                    logger.warning("could not chmod socket to 0600: \(err, privacy: .public)")
-                }
-                logger.info("agent listening on \(self.socketPath, privacy: .public)")
-            case .failed(let error):
-                logger.error("listener failed: \(error.localizedDescription, privacy: .public)")
-                exit(1)
-            default: break
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw Self.lastPOSIXError() }
+        func fail() -> Error {
+            let error = Self.lastPOSIXError()
+            close(fd)
+            return error
+        }
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
+        guard bound == 0 else { throw fail() }
 
-        listener?.newConnectionHandler = { connection in
-            self.handleConnection(connection)
+        // Restrict the socket to owner-only, before listen(2) so nobody can
+        // connect in between. File system permissions are our peer-auth
+        // fence: only the process owner can connect(2) to a 0600 Unix socket.
+        if chmod(socketPath, 0o600) != 0 {
+            let err = String(cString: strerror(errno))
+            logger.warning("could not chmod socket to 0600: \(err, privacy: .public)")
         }
+        guard listen(fd, SOMAXCONN) == 0,
+              fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
+              fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw fail() }
 
-        listener?.start(queue: .main)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler { [self] in acceptConnections(on: fd, source: source) }
+        source.setCancelHandler { close(fd) }
+        acceptQueue.sync { acceptSource = source }
+        source.resume()
+        logger.info("agent listening on \(self.socketPath, privacy: .public)")
+    }
+
+    /// Stop accepting and drop every client. `paprika serve` just exits;
+    /// tests call this so finished servers don't linger.
+    public func stop() {
+        acceptQueue.sync {
+            acceptSource?.cancel()   // its cancel handler closes the socket
+            acceptSource = nil
+            for client in lock.withLock({ Array(clients.values) }) {
+                disconnect(client)
+            }
+        }
+    }
+
+    private static func lastPOSIXError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
     // MARK: - Connections
 
-    private func handleConnection(_ connection: NWConnection) {
-        let client = Client(connection)
+    /// Accept everything pending. Runs on acceptQueue.
+    private func acceptConnections(on listener: Int32, source: DispatchSourceRead) {
+        while !source.isCancelled {
+            let fd = accept(listener, nil, nil)
+            if fd >= 0 {
+                handleConnection(fd)
+                continue
+            }
+            switch errno {
+            case EAGAIN:   // also EWOULDBLOCK: nothing more to accept
+                return
+            case EINTR, ECONNABORTED:
+                continue
+            case EMFILE, ENFILE, ENOBUFS, ENOMEM:
+                // Out of descriptors or memory. The connection waits in the
+                // backlog; pause rather than spin on a source that stays
+                // readable until it is accepted.
+                let err = String(cString: strerror(errno))
+                logger.error("accept failed: \(err, privacy: .public); pausing")
+                source.suspend()
+                acceptQueue.asyncAfter(deadline: .now() + 0.25) { source.resume() }
+                return
+            default:
+                let err = String(cString: strerror(errno))
+                logger.error("listener failed: \(err, privacy: .public)")
+                exit(1)
+            }
+        }
+    }
+
+    /// Runs on acceptQueue, like stop(), so a client is always reading
+    /// before anything else can disconnect it.
+    private func handleConnection(_ fd: Int32) {
+        // Non-blocking, so the io queue never stalls in read(2). No
+        // SIGPIPE: by default, writing to a client that has gone kills
+        // the whole agent.
+        var on: Int32 = 1
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
+              fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            close(fd)
+            return
+        }
+
+        let client = Client(fd: fd, peerPID: PeerProcess.pid(ofSocket: fd))
         var evicted: Client?
         let admitted: Bool = lock.withLock {
             if clients.count >= Self.maxClients,
@@ -143,29 +240,30 @@ public class AgentServer {
         }
         if let evicted {
             logger.warning("client limit (\(Self.maxClients)) reached; dropping the longest-idle client")
-            evicted.connection.cancel()
+            disconnect(evicted)
         }
         guard admitted else {
             logger.warning("client limit (\(Self.maxClients)) reached and every client is busy; refusing connection")
-            connection.cancel()
+            close(fd)
             return
         }
 
-        // Network.framework releases these handlers once the connection is
-        // cancelled, which breaks the client <-> connection reference cycle.
-        connection.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed:
-                self?.forget(client)
-                connection.cancel()
-            case .cancelled:
-                self?.forget(client)
-            default:
-                break
+        // The source's handlers hold the client (and the server) until it
+        // is cancelled, which every way of ending a connection does.
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: client.io)
+        source.setEventHandler { [self] in readAvailable(client) }
+        source.setCancelHandler { [self] in
+            // Reading is over. Close from the work queue once the requests
+            // already queued there have been answered.
+            client.reader = nil
+            client.work.async { [self] in
+                client.closed = true
+                close(client.fd)
+                forget(client)
             }
         }
-        connection.start(queue: client.io)
-        receive(client)
+        client.reader = source
+        source.resume()
     }
 
     private func forget(_ client: Client) {
@@ -175,46 +273,61 @@ public class AgentServer {
         }
     }
 
-    private func receive(_ client: Client) {
-        client.connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] content, _, isComplete, error in
-            guard let self else { return }
-            if let content { client.buffer.append(content) }
+    /// Drop a client from any queue.
+    private func disconnect(_ client: Client) {
+        client.io.async { [self] in hangUp(client) }
+    }
 
-            do {
-                while let frame = try Self.nextFrame(from: &client.buffer) {
-                    guard self.enqueue(frame, for: client) else {
-                        logger.warning("client queued more than \(Self.maxQueuedPerClient) requests; disconnecting")
-                        client.connection.cancel()
-                        return
-                    }
-                }
-            } catch {
-                logger.warning("rejecting agent message: \(String(describing: error), privacy: .public)")
-                client.connection.cancel()
-                return
-            }
+    /// Drop a client now (io queue): stop reading, and shut the socket so
+    /// the peer sees EOF and a reply stuck in write(2) fails. Its queued
+    /// sign requests don't prompt. The read source's cancel handler closes
+    /// the descriptor.
+    private func hangUp(_ client: Client) {
+        forget(client)
+        guard let reader = client.reader, !reader.isCancelled else { return }
+        shutdown(client.fd, SHUT_RDWR)
+        reader.cancel()
+    }
 
-            if let error {
-                logger.error("connection error: \(error.localizedDescription, privacy: .public)")
-                client.connection.cancel()
-                return
-            }
-            if isComplete {
-                // The peer closed its end. Still answer what it already sent
-                // (`printf ... | nc -U` style clients rely on that), then
-                // close once the work queue has drained. Its sign requests
-                // are skipped rather than prompted: see performSign.
-                self.lock.withLock { client.gone = true }
-                client.work.async {
-                    client.connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
-                                           completion: .contentProcessed { _ in client.connection.cancel() })
-                }
-                return
-            }
-
-            self.armPartialMessageTimer(client)
-            self.receive(client)
+    /// The socket is readable. Runs on the client's io queue.
+    private func readAvailable(_ client: Client) {
+        guard let reader = client.reader, !reader.isCancelled else { return }
+        let count = withUnsafeTemporaryAllocation(byteCount: 64 * 1024, alignment: 1) { chunk -> Int in
+            let n = read(client.fd, chunk.baseAddress, chunk.count)
+            if n > 0 { client.buffer.append(contentsOf: UnsafeRawBufferPointer(rebasing: chunk[..<n])) }
+            return n
         }
+        if count < 0 {
+            if errno == EAGAIN || errno == EINTR { return }
+            let err = String(cString: strerror(errno))
+            logger.error("connection error: \(err, privacy: .public)")
+            hangUp(client)
+            return
+        }
+        if count == 0 {
+            // The peer closed its end. Still answer what it already sent
+            // (`printf ... | nc -U` style clients rely on that), then
+            // close once the work queue has drained. Its sign requests
+            // are skipped rather than prompted: see performSign.
+            lock.withLock { client.gone = true }
+            reader.cancel()
+            return
+        }
+
+        do {
+            while let frame = try Self.nextFrame(from: &client.buffer) {
+                guard enqueue(frame, for: client) else {
+                    logger.warning("client queued more than \(Self.maxQueuedPerClient) requests; disconnecting")
+                    hangUp(client)
+                    return
+                }
+            }
+        } catch {
+            logger.warning("rejecting agent message: \(String(describing: error), privacy: .public)")
+            hangUp(client)
+            return
+        }
+        armPartialMessageTimer(client)
     }
 
     /// Pops one complete length-prefixed message off the front of
@@ -242,10 +355,10 @@ public class AgentServer {
         guard client.partialSince == nil else { return }
         let started = Date()
         client.partialSince = started
-        client.io.asyncAfter(deadline: .now() + Self.partialMessageTimeout) {
+        client.io.asyncAfter(deadline: .now() + Self.partialMessageTimeout) { [self] in
             guard client.partialSince == started else { return }
             logger.warning("dropping client: message incomplete after \(Int(Self.partialMessageTimeout))s")
-            client.connection.cancel()
+            hangUp(client)
         }
     }
 
@@ -276,7 +389,7 @@ public class AgentServer {
             }
             if isSign && !holdsSignSlot {
                 logger.warning("\(Self.maxPendingSigns) sign requests already pending; refusing another")
-                sendFailure(connection: client.connection)
+                sendFailure(to: client)
                 return
             }
             processMessage(message, client: client)
@@ -294,38 +407,59 @@ public class AgentServer {
 
             switch msgType {
             case 11: // SSH2_AGENTC_REQUEST_IDENTITIES
-                try handleRequestIdentities(connection: client.connection)
+                try handleRequestIdentities(client)
             case 13: // SSH2_AGENTC_SIGN_REQUEST
                 try handleSignRequest(reader: &reader, client: client)
             default:
-                sendFailure(connection: client.connection)
+                sendFailure(to: client)
             }
         } catch {
             logger.error("protocol error: \(error.localizedDescription, privacy: .public)")
-            sendFailure(connection: client.connection)
+            sendFailure(to: client)
         }
     }
 
-    private func sendFailure(connection: NWConnection) {
-        let data = Data([5])
-        send(payload: data, connection: connection)
+    private static let failure = Data([5])   // SSH_AGENT_FAILURE
+
+    private func sendFailure(to client: Client) {
+        send(Self.failure, to: client)
     }
 
-    private func send(payload: Data, connection: NWConnection) {
+    /// Write one framed reply. Work queue only. Waits while the client's
+    /// socket buffer is full, up to replyTimeout, then drops the client.
+    private func send(_ payload: Data, to client: Client) {
+        guard !client.closed else { return }
         var writer = SSHWriter()
         writer.write(UInt32(payload.count))
         writer.writeRaw(payload)
 
-        connection.send(content: writer.data, completion: .contentProcessed { error in
-            if let error = error {
-                logger.error("send error: \(error.localizedDescription, privacy: .public)")
+        let deadline = Date() + Self.replyTimeout
+        let problem: String? = writer.data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let n = write(client.fd, bytes.baseAddress! + offset, bytes.count - offset)
+                if n > 0 {
+                    offset += n
+                    continue
+                }
+                if n < 0 && errno == EINTR { continue }
+                guard n < 0 && errno == EAGAIN else { return String(cString: strerror(errno)) }
+                let wait = Int32(deadline.timeIntervalSinceNow * 1000)
+                guard wait > 0 else { return "client not reading its replies" }
+                var pfd = pollfd(fd: client.fd, events: Int16(POLLOUT), revents: 0)
+                _ = poll(&pfd, 1, wait)
             }
-        })
+            return nil
+        }
+        if let problem {
+            logger.error("send error: \(problem, privacy: .public)")
+            disconnect(client)
+        }
     }
 
     // MARK: - Handlers
 
-    private func handleRequestIdentities(connection: NWConnection) throws {
+    private func handleRequestIdentities(_ client: Client) throws {
         let keys = try keyManager.allKeyNames()
         var writer = SSHWriter()
         writer.write(UInt8(12)) // SSH2_AGENT_IDENTITIES_ANSWER
@@ -347,7 +481,7 @@ public class AgentServer {
         writer.write(validKeyCount)
         writer.writeRaw(identitiesBuffer)
 
-        send(payload: writer.data, connection: connection)
+        send(writer.data, to: client)
     }
 
     private func handleSignRequest(reader: inout SSHReader, client: Client) throws {
@@ -355,18 +489,22 @@ public class AgentServer {
         let dataToSign = try reader.readData()
         let _ = try reader.readUInt32() // flags
 
-        // signQueue serializes Touch ID dialogs across clients. sync keeps
+        // signQueue serializes Touch ID prompts across clients. sync keeps
         // this client's later requests waiting until this reply is sent.
-        signQueue.sync {
+        // The reply is written after leaving signQueue, so a client that
+        // won't read it holds up only itself, not everyone's prompts.
+        let reply = signQueue.sync {
             performSign(keyBlob: keyBlob, dataToSign: dataToSign, client: client)
         }
+        if let reply { send(reply, to: client) }
     }
 
-    private func performSign(keyBlob: Data, dataToSign: Data, client: Client) {
-        let connection = client.connection
+    /// The reply to a sign request, or nil to send nothing (the client
+    /// has gone). Runs on signQueue, called from the client's work queue.
+    private func performSign(keyBlob: Data, dataToSign: Data, client: Client) -> Data? {
         if lock.withLock({ client.gone }) {
             logger.info("dropping sign request: client disconnected before its turn")
-            return
+            return nil
         }
 
         let keys: [String]
@@ -374,30 +512,71 @@ public class AgentServer {
             keys = try keyManager.allKeyNames()
         } catch {
             logger.error("listKeys failed: \(error.localizedDescription, privacy: .public)")
-            sendFailure(connection: connection)
-            return
+            return Self.failure
         }
 
         guard let keyName = keys.first(where: { (try? keyManager.publicKeyBlob(name: $0)) == keyBlob }) else {
-            sendFailure(connection: connection)
-            return
+            return Self.failure
         }
 
-        let reason = AgentServer.signContextDescription(for: dataToSign)
+        let purpose = SignPurpose(dataToSign: dataToSign)
+        let requester = client.peerPID.flatMap { PeerProcess.requester(PeerProcess.ancestry(of: $0)) }
+        var reason = purpose.reason
+        if let requester { reason += ", from \(requester)" }
+
+        // Last look before prompting: a client that sent its request and
+        // hung up at once may not have been noticed by its io queue yet.
+        if peerHasLeft(client) {
+            logger.info("dropping sign request: client disconnected before its turn")
+            lock.withLock { client.gone = true }
+            return nil
+        }
         logger.info("signing: \(reason, privacy: .public) with key \(keyName, privacy: .public)")
 
-        if (try? keyManager.isPostQuantum(name: keyName)) == true {
+        let postQuantum = (try? keyManager.isPostQuantum(name: keyName)) == true
+        if postQuantum {
             logger.warning("key \(keyName, privacy: .public) is a software post-quantum key: its private key is held in agent memory while signing")
+        }
+
+        // One context per request, thrown away after it, so no approval
+        // ever covers a second signature.
+        let authentication = LAContext()
+        defer { authentication.invalidate() }
+
+        if let approver {
+            let request = SignApprovalRequest(
+                action: purpose.action,
+                reason: reason,
+                keyName: Self.promptSafe(keyName),
+                keyType: SSHKeyFormat.keyTypeName(blob: keyBlob),
+                keyInEnclave: !postQuantum,
+                fingerprint: SSHKeyFormat.fingerprint(blob: keyBlob),
+                requester: requester)
+            do {
+                try approver.approve(request, context: authentication) { [lock] in
+                    lock.withLock { client.gone }
+                }
+            } catch SignApprovalError.unavailable(let why) {
+                // Nothing was asked. The signature below brings up the
+                // system Touch ID dialog, as it does with no approver.
+                logger.info("approval window unavailable (\(why, privacy: .public)); using the system Touch ID dialog")
+            } catch SignApprovalError.abandoned {
+                logger.info("dropping sign request: client disconnected while it was on screen")
+                return nil
+            } catch {
+                logger.notice("sign request \(String(describing: error), privacy: .public)")
+                return Self.failure
+            }
         }
 
         // The SSH signature blob for the key's own type.
         let signature: Data
         do {
-            signature = try keyManager.sshSignature(data: dataToSign, keyName: keyName, reason: reason)
+            signature = try keyManager.sshSignature(
+                data: dataToSign, keyName: keyName, reason: reason, context: authentication)
         } catch {
             logger.error("signing error: \(error.localizedDescription, privacy: .public)")
-            sendFailure(connection: connection)
-            return
+            return Self.failure
         }
 
         // Only audit on success — a denied Touch ID prompt throws above
@@ -407,72 +586,26 @@ public class AgentServer {
         var responseWriter = SSHWriter()
         responseWriter.write(UInt8(14)) // SSH2_AGENT_SIGN_RESPONSE
         responseWriter.write(signature)
+        return responseWriter.data
+    }
 
-        send(payload: responseWriter.data, connection: connection)
+    /// True if the client has closed its end. Call only while holding up
+    /// the client's work queue.
+    private func peerHasLeft(_ client: Client) -> Bool {
+        guard !client.closed else { return true }
+        var byte: UInt8 = 0
+        return recv(client.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0
     }
 
     // MARK: - Context extraction
 
-    /// Best-effort decode of an SSH sign request's data-to-sign blob
-    /// into a human-readable description for the Touch ID dialog.
-    ///
-    /// Two payload shapes are recognized:
-    ///
-    ///   * **SSHSIG** (OpenSSH PROTOCOL.sshsig, used by `ssh-keygen -Y
-    ///     sign` and therefore by `git commit -S`). The signed data is
-    ///     the ASCII magic `SSHSIG` followed by length-prefixed namespace,
-    ///     reserved, hash algorithm, and message hash strings. There is
-    ///     no version field: that only appears in the armored signature
-    ///     file. We extract the namespace (`git`, `file`, etc.).
-    ///
-    ///   * **SSH publickey auth request** (RFC 4252 §7). The signed
-    ///     blob starts with a length-prefixed session identifier, then
-    ///     a single byte equal to 50 (`SSH_MSG_USERAUTH_REQUEST`),
-    ///     then length-prefixed username, service, method strings.
-    ///     OpenSSH 8.9+ sends method `publickey-hostbound-v00@openssh.com`
-    ///     instead of `publickey` whenever the server supports it; the
-    ///     leading fields are the same. We extract username + service.
-    ///
-    /// Client-supplied strings pass through `promptSafe` before they reach
-    /// the dialog. Any parse failure falls back to a generic description.
-    /// Never throws — a prompt that says "authorize SSH signing" is a bad
-    /// UX, not a security failure.
+    /// One line saying what `data` is a request to sign, for the system
+    /// Touch ID dialog and the audit log. See `SignPurpose`.
     internal static func signContextDescription(for data: Data) -> String {
-        // SSHSIG path
-        let sigMagic = Data("SSHSIG".utf8)
-        if data.count >= 6, data.prefix(6) == sigMagic {
-            // Wrap in fresh Data so the slice has 0-based indices —
-            // SSHReader does subdata(in: 0..<N) which would otherwise
-            // trap on a Data.SubSequence whose startIndex is 6.
-            var reader = SSHReader(data: Data(data.dropFirst(6)))
-            if let namespace = try? reader.readString(), !namespace.isEmpty {
-                switch namespace {
-                case "git":
-                    return "Paprika: sign git commit or tag"
-                case "file":
-                    return "Paprika: sign file"
-                default:
-                    return "Paprika: sign \(promptSafe(namespace))"
-                }
-            }
-            return "Paprika: sign SSHSIG request"
-        }
-
-        // SSH auth request path
-        var reader = SSHReader(data: data)
-        if (try? reader.readData()) != nil,                          // session_id
-           let msgType = try? reader.readByte(), msgType == 50,      // USERAUTH_REQUEST
-           let user = try? reader.readString(),
-           let service = try? reader.readString(),
-           let method = try? reader.readString(),
-           method == "publickey" || method == "publickey-hostbound-v00@openssh.com" {
-            return "Paprika: SSH auth as \(promptSafe(user)) (\(promptSafe(service)))"
-        }
-
-        return "Paprika: authorize SSH signing"
+        SignPurpose(dataToSign: data).reason
     }
 
-    /// Make client-supplied text safe to show in the Touch ID dialog.
+    /// Make client-supplied text safe to show in a Touch ID prompt.
     /// Control, format (bidi overrides, zero-width), and line/paragraph
     /// separator characters become "?", and long text is cut short, so a
     /// sign request can't reorder the prompt or push the real context
@@ -506,5 +639,93 @@ public class AgentServer {
             data.insert(0, at: 0)
         }
         writer.write(data)
+    }
+}
+
+/// What a sign request is for, decoded on a best-effort basis from the
+/// data to sign.
+///
+/// Two payload shapes are recognized:
+///
+///   * **SSHSIG** (OpenSSH PROTOCOL.sshsig, used by `ssh-keygen -Y
+///     sign` and therefore by `git commit -S`). The signed data is
+///     the ASCII magic `SSHSIG` followed by length-prefixed namespace,
+///     reserved, hash algorithm, and message hash strings. There is
+///     no version field: that only appears in the armored signature
+///     file. We extract the namespace (`git`, `file`, etc.).
+///
+///   * **SSH publickey auth request** (RFC 4252 §7). The signed
+///     blob starts with a length-prefixed session identifier, then
+///     a single byte equal to 50 (`SSH_MSG_USERAUTH_REQUEST`),
+///     then length-prefixed username, service, method strings.
+///     OpenSSH 8.9+ sends method `publickey-hostbound-v00@openssh.com`
+///     instead of `publickey` whenever the server supports it; the
+///     leading fields are the same. We extract username + service.
+///
+/// Client-supplied strings pass through `promptSafe` on the way in. Any
+/// parse failure is `.unknown`: a prompt that says "authorize SSH
+/// signing" is a bad UX, not a security failure.
+enum SignPurpose: Equatable {
+    /// An SSHSIG signature. The namespace is nil if it can't be read.
+    case signature(namespace: String?)
+    /// A login as `user`.
+    case login(user: String, service: String)
+    case unknown
+
+    init(dataToSign data: Data) {
+        // SSHSIG path
+        let sigMagic = Data("SSHSIG".utf8)
+        if data.count >= 6, data.prefix(6) == sigMagic {
+            // Wrap in fresh Data so the slice has 0-based indices —
+            // SSHReader does subdata(in: 0..<N) which would otherwise
+            // trap on a Data.SubSequence whose startIndex is 6.
+            var reader = SSHReader(data: Data(data.dropFirst(6)))
+            if let namespace = try? reader.readString(), !namespace.isEmpty {
+                self = .signature(namespace: AgentServer.promptSafe(namespace))
+            } else {
+                self = .signature(namespace: nil)
+            }
+            return
+        }
+
+        // SSH auth request path
+        var reader = SSHReader(data: data)
+        if (try? reader.readData()) != nil,                          // session_id
+           let msgType = try? reader.readByte(), msgType == 50,      // USERAUTH_REQUEST
+           let user = try? reader.readString(),
+           let service = try? reader.readString(),
+           let method = try? reader.readString(),
+           method == "publickey" || method == "publickey-hostbound-v00@openssh.com" {
+            self = .login(user: AgentServer.promptSafe(user), service: AgentServer.promptSafe(service))
+            return
+        }
+
+        self = .unknown
+    }
+
+    /// One line for the system Touch ID dialog and the audit log.
+    var reason: String {
+        switch self {
+        case .signature(namespace: "git"): return "Paprika: sign git commit or tag"
+        case .signature(namespace: "file"): return "Paprika: sign file"
+        case .signature(namespace: let namespace?): return "Paprika: sign \(namespace)"
+        case .signature(namespace: nil): return "Paprika: sign SSHSIG request"
+        case .login(let user, let service): return "Paprika: SSH auth as \(user) (\(service))"
+        case .unknown: return "Paprika: authorize SSH signing"
+        }
+    }
+
+    /// The same, worded for the approval window, which already says who
+    /// is asking and with which key.
+    var action: String {
+        switch self {
+        case .signature(namespace: "git"): return "Sign a Git commit or tag"
+        case .signature(namespace: "file"): return "Sign a file"
+        case .signature(namespace: let namespace?): return "Sign data (namespace \(namespace))"
+        case .signature(namespace: nil): return "Sign data"
+        case .login(let user, "ssh-connection"): return "SSH login as \(user)"
+        case .login(let user, let service): return "SSH login as \(user) (\(service))"
+        case .unknown: return "Sign unrecognized data"
+        }
     }
 }

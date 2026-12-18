@@ -218,27 +218,39 @@ open class KeyManager {
     }
 
     /// Sign `data` and return the SSH signature blob for the key's type.
-    open func sshSignature(data: Data, keyName: String, reason: String) throws -> Data {
+    /// See `sign` for `context`.
+    open func sshSignature(data: Data, keyName: String, reason: String,
+                           context: LAContext? = nil) throws -> Data {
         if let key = try getKey(name: keyName) {
             guard let point = getPublicKeyData(key: key), let curve = ECCurve(publicPoint: point) else {
                 throw KeyManagerError.unsupportedKey("'\(keyName)' is not on a curve Paprika supports")
             }
-            let der = try sign(data: data, keyName: keyName, reason: reason)
+            let der = try sign(data: data, keyName: keyName, reason: reason, context: context)
             return try SSHKeyFormat.ecdsaSignatureBlob(curve: curve, der: der)
         }
         let signature = try postQuantum.sign(
-            data: data, name: keyName, reason: reason + " (software post-quantum key)")
+            data: data, name: keyName, reason: reason + " (software post-quantum key)", context: context)
         return MLDSA44Ed25519.signatureBlob(signature: signature)
     }
-    
-    open func sign(data: Data, keyName: String, reason: String = "Paprika: authorize SSH signing") throws -> Data {
+
+    /// Sign `data` with an enclave key.
+    ///
+    /// `context` is the caller's authentication for this one signature. If
+    /// the user has already put their fingerprint into it, the enclave
+    /// accepts that and nothing more is asked. If they haven't, or there
+    /// is no context, the system Touch ID dialog comes up and shows
+    /// `reason`, which should say what is being signed ("SSH auth as foo
+    /// (ssh-connection)", "sign git commit or tag", etc.).
+    ///
+    /// A context must never be passed for a second signature: one Touch ID
+    /// approval covers one signature.
+    open func sign(data: Data, keyName: String, reason: String = "Paprika: authorize SSH signing",
+                   context: LAContext? = nil) throws -> Data {
         let tag = (Self.tagPrefix + keyName).data(using: .utf8)!
-        // Fresh LAContext per call — no cached authentication carries over,
-        // so the Secure Enclave will demand Touch ID every time. The caller
-        // supplies a human-readable reason string so the Touch ID dialog
-        // tells the user what is actually being signed ("SSH auth as foo @
-        // ssh-connection", "sign git commit or tag", etc.).
-        let context = LAContext()
+        // No context from the caller means a fresh one: no cached
+        // authentication carries over, so the Secure Enclave demands
+        // Touch ID every time.
+        let context = context ?? LAContext()
         context.localizedReason = reason
 
         let query: [String: Any] = [

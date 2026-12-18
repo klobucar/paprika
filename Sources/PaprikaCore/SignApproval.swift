@@ -1,0 +1,69 @@
+import Foundation
+import LocalAuthentication
+
+/// One sign request, as shown to the user before they approve it.
+///
+/// Every string that came from the client or the requesting process has
+/// already been through `AgentServer.promptSafe`.
+public struct SignApprovalRequest: Equatable, Sendable {
+    /// What the signature is for: "SSH login as git".
+    public var action: String
+    /// The same in one line, as the system Touch ID dialog and the audit
+    /// log have it: "Paprika: SSH auth as git (ssh-connection), from ssh in iTerm".
+    public var reason: String
+    public var keyName: String
+    /// "ECDSA P-384".
+    public var keyType: String
+    /// False for a software post-quantum key, which the enclave only wraps.
+    public var keyInEnclave: Bool
+    /// "SHA256:…"
+    public var fingerprint: String
+    /// What asked, or nil if the connecting process couldn't be read.
+    public var requester: Requester?
+
+    public init(action: String, reason: String, keyName: String, keyType: String,
+                keyInEnclave: Bool, fingerprint: String, requester: Requester?) {
+        self.action = action
+        self.reason = reason
+        self.keyName = keyName
+        self.keyType = keyType
+        self.keyInEnclave = keyInEnclave
+        self.fingerprint = fingerprint
+        self.requester = requester
+    }
+}
+
+public enum SignApprovalError: Error, CustomStringConvertible {
+    /// The user said no, or Touch ID didn't match.
+    case denied(String)
+    /// The client hung up while the request was on screen.
+    case abandoned
+    /// The request can't be shown here. Nothing was asked, and the
+    /// context is untouched, so the system Touch ID dialog can take over.
+    case unavailable(String)
+
+    public var description: String {
+        switch self {
+        case .denied(let why): return "not approved: \(why)"
+        case .abandoned: return "the client disconnected before the request was answered"
+        case .unavailable(let why): return "can't show the request: \(why)"
+        }
+    }
+}
+
+/// Shows a sign request in place of the system Touch ID dialog.
+///
+/// The approval is still Touch ID, and still the enclave's to check: the
+/// approver only gets the user's fingerprint into `context`, which the
+/// agent made for this one signature and invalidates right after it.
+public protocol SignApprover: AnyObject {
+    /// Shows `request` and returns once the user has approved it with
+    /// Touch ID, leaving `context` authenticated. Throws a
+    /// `SignApprovalError` otherwise.
+    ///
+    /// Called off the main thread, one request at a time, and blocks
+    /// until there is an answer. `isAbandoned` turns true if the client
+    /// goes away in the meantime.
+    func approve(_ request: SignApprovalRequest, context: LAContext,
+                 isAbandoned: @escaping @Sendable () -> Bool) throws
+}

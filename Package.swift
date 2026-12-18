@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .executable(name: "paprika", targets: ["paprika"]),
         .library(name: "PaprikaCore", targets: ["PaprikaCore"]),
+        .library(name: "PaprikaUI", targets: ["PaprikaUI"]),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.7.1"),
@@ -26,10 +27,20 @@ let package = Package(
             name: "PaprikaCore",
             dependencies: ["CMLDSA44"]
         ),
+        // The approval window. Apart from PaprikaCore so that the agent's
+        // protocol and key handling build, and are tested, without AppKit.
+        // The logo is compiled in rather than bundled: the agent ships as
+        // one binary, with no resource bundle to go missing beside it.
+        .target(
+            name: "PaprikaUI",
+            dependencies: ["PaprikaCore"],
+            resources: [.embedInCode("Resources/PaprikaLogo.png")]
+        ),
         .executableTarget(
             name: "paprika",
             dependencies: [
                 "PaprikaCore",
+                "PaprikaUI",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "Sources/PaprikaCLI"

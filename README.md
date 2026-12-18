@@ -85,7 +85,9 @@ paprika generate github
 paprika show github | pbcopy
 ```
 
-Paste the public key into your Git host's SSH key settings or add it to a server's `~/.ssh/authorized_keys`. Then use `ssh` or `git push` as usual. Touch ID comes up when the client requests a signature. To print the key's SHA-256 fingerprint, run `paprika show github --fingerprint`.
+Paste the public key into your Git host's SSH key settings or add it to a server's `~/.ssh/authorized_keys`. Then use `ssh` or `git push` as usual. To print the key's SHA-256 fingerprint, run `paprika show github --fingerprint`.
+
+When the client requests a signature, Paprika shows the request in a window: what asked (for example, `git → ssh in Terminal`), what the signature is for, and which key it would use. Touch the Touch ID sensor to approve, or choose Deny. If Touch ID can't run in the window, such as with the lid closed and no Touch ID keyboard, the system Touch ID dialog asks instead.
 
 ### Sign Git commits
 
@@ -101,7 +103,7 @@ Add `--global` to apply the Git settings across repos. You can leave out the key
 
 ### Use your key from a remote machine
 
-Connect with `ssh -A minimac` from the Mac running Paprika. SSH and Git commands on the remote machine can use the forwarded agent, and the Touch ID prompt appears on your Mac.
+Connect with `ssh -A minimac` from the Mac running Paprika. SSH and Git commands on the remote machine can use the forwarded agent, and the request appears on your Mac, where it names your local `ssh` as the requester.
 
 Forward your agent only to hosts you trust. A privileged process on the remote host can send signing requests through the forwarded socket while the session is open. Those requests still prompt for Touch ID. If the remote machine is just a hop on the way to another host, use `ssh -J` to connect through it without forwarding the agent.
 
@@ -191,7 +193,9 @@ Paprika generates ECDSA P-384 and P-256 keys inside the Secure Enclave. The priv
 
 The agent listens on a local Unix socket at `~/.paprika/agent.sock`. It checks ownership of the socket directory, sets directory permissions to `0700` and socket permissions to `0600`, and caps incoming messages at 256 KiB.
 
-A process running as you can still ask the agent to sign. Decline Touch ID prompts you didn't expect. Paprika assumes macOS and the Secure Enclave are trusted. For vulnerability reports, see the [security policy](SECURITY.md).
+A process running as you can still ask the agent to sign. Decline requests you didn't expect. The window names the requester from the connecting process and its parents. It shows an app's own name and icon only when the app's signature is from Apple, the App Store, or an identified developer. Anything else is listed by its file name, with a plain icon. Treat all of it as a hint: a process running as you can call itself `ssh`, run the real one, or have a genuine app run it. Paprika never allows or refuses a request because of it.
+
+The window is Paprika's, but the approval isn't. Your fingerprint goes from the sensor to macOS, and the Secure Enclave checks it before it signs. One approval covers one signature. Paprika assumes macOS and the Secure Enclave are trusted. For vulnerability reports, see the [security policy](SECURITY.md).
 
 ## Credits
 

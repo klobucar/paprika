@@ -3,6 +3,7 @@ import CryptoKit
 @testable import PaprikaCore
 import Network
 import Security
+import LocalAuthentication
 
 class MockKeyManager: KeyManager {
     // Keep a persistent key for the test session
@@ -43,7 +44,7 @@ class MockKeyManager: KeyManager {
         return SecKeyCopyExternalRepresentation(publicKey, &error) as Data?
     }
     
-    override func sign(data: Data, keyName: String, reason: String = "") throws -> Data {
+    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil) throws -> Data {
         guard let key = testKey else {
             throw KeyManagerError.signingFailed("No test key available")
         }
@@ -134,7 +135,7 @@ final class AgentProtocolTests: XCTestCase {
         connection.start(queue: .global())
         
         waitForExpectations(timeout: 5, handler: nil)
-        server.listener?.cancel()
+        server.stop()
     }
     
     func testSignRequest() throws {
@@ -188,7 +189,7 @@ final class AgentProtocolTests: XCTestCase {
         }
         connection.start(queue: .global())
         waitForExpectations(timeout: 5, handler: nil)
-        server.listener?.cancel()
+        server.stop()
     }
     
     func getIdentity(connection: NWConnection, completion: @escaping (Data) -> Void) {
@@ -572,7 +573,7 @@ final class ProtocolDefenseTests: XCTestCase {
         let socketPath = "/tmp/ppk-\(UUID().uuidString.prefix(8)).sock"
         let server = AgentServer(socketPath: socketPath, keyManager: MockKeyManager(), auditLog: scratchAuditLog())
         try server.start()
-        defer { server.listener?.cancel() }
+        defer { server.stop() }
 
         let expectation = self.expectation(description: "Connection closed")
         // The receive callback and the state handler can both observe the
@@ -612,7 +613,7 @@ final class ProtocolDefenseTests: XCTestCase {
         let socketPath = "/tmp/ppk-\(UUID().uuidString.prefix(8)).sock"
         let server = AgentServer(socketPath: socketPath, keyManager: MockKeyManager(), auditLog: scratchAuditLog())
         try server.start()
-        defer { server.listener?.cancel() }
+        defer { server.stop() }
 
         let expectation = self.expectation(description: "Got failure byte")
 
@@ -647,7 +648,7 @@ final class ProtocolDefenseTests: XCTestCase {
         let socketPath = "/tmp/ppk-\(UUID().uuidString.prefix(8)).sock"
         let server = AgentServer(socketPath: socketPath, keyManager: MockKeyManager(), auditLog: scratchAuditLog())
         try server.start()
-        defer { server.listener?.cancel() }
+        defer { server.stop() }
 
         let expectation = self.expectation(description: "Got failure byte")
 

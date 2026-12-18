@@ -137,15 +137,17 @@ public final class PostQuantumKeyStore {
     }
 
     /// Sign `data`, returning the raw hybrid signature. Asks for Touch ID
-    /// with `reason`, and holds the private key in memory only for the
-    /// duration of the call.
-    public func sign(data: Data, name: String, reason: String) throws -> Data {
+    /// with `reason`, unless the user has already approved in `context`,
+    /// and holds the private key in memory only for the duration of the
+    /// call. A context must never be passed for a second signature.
+    public func sign(data: Data, name: String, reason: String, context: LAContext? = nil) throws -> Data {
         guard #available(macOS 26.0, *) else { throw Failure.unsupportedSystem }
         guard let stored = try storage.read(name) else { throw Failure.notFound(name) }
         let record = try decode(stored, name: name)
 
-        // Fresh context per call, so one approval never covers two signs.
-        let context = LAContext()
+        // No context from the caller means a fresh one, so one approval
+        // never covers two signs.
+        let context = context ?? LAContext()
         context.localizedReason = reason
 
         let wrappingKey = try SecureEnclave.MLKEM1024.PrivateKey(

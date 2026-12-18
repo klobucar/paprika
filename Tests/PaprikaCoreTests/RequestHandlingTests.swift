@@ -1,5 +1,6 @@
 import XCTest
 import Darwin
+import LocalAuthentication
 @testable import PaprikaCore
 
 func agentFrame(_ payload: Data) -> Data {
@@ -15,8 +16,8 @@ final class RawAgentClient {
     private var fd: Int32 = -1
 
     /// Connects, retrying while the server's listener comes up.
-    init(path: String) throws {
-        for _ in 0..<100 {
+    init(path: String, attempts: Int = 100) throws {
+        for _ in 0..<attempts {
             fd = socket(AF_UNIX, SOCK_STREAM, 0)
             var addr = sockaddr_un()
             addr.sun_family = sa_family_t(AF_UNIX)
@@ -29,6 +30,9 @@ final class RawAgentClient {
             if rc == 0 {
                 var tv = timeval(tv_sec: 5, tv_usec: 0)
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                // A write after the server hangs up must fail, not kill the test run.
+                var on: Int32 = 1
+                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
                 return
             }
             Darwin.close(fd)
@@ -70,9 +74,8 @@ final class RawAgentClient {
 }
 
 extension XCTestCase {
-    /// Run blocking socket code off the main thread. AgentServer's listener
-    /// delivers new connections on the main queue, which has to keep
-    /// spinning (wait(for:) does that) for the server to accept anyone.
+    /// Run blocking socket code off the main thread, under a timeout, so a
+    /// server that never answers fails the test instead of hanging it.
     func offMain(timeout: TimeInterval = 15, _ body: @escaping () throws -> Void) {
         let done = expectation(description: "client finished")
         DispatchQueue.global().async {
@@ -89,10 +92,10 @@ final class SlowMockKeyManager: MockKeyManager {
     private var calls = 0
     var signCalls: Int { lock.withLock { calls } }
 
-    override func sign(data: Data, keyName: String, reason: String = "") throws -> Data {
+    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil) throws -> Data {
         lock.withLock { calls += 1 }
         usleep(300_000)
-        return try super.sign(data: data, keyName: keyName, reason: reason)
+        return try super.sign(data: data, keyName: keyName, reason: reason, context: context)
     }
 }
 
@@ -144,7 +147,7 @@ final class RequestHandlingTests: XCTestCase {
         let keyManager = SlowMockKeyManager()
         let server = AgentServer(socketPath: socketPath, keyManager: keyManager, auditLog: scratchAuditLog())
         try server.start()
-        defer { server.listener?.cancel(); unlink(socketPath) }
+        defer { server.stop(); unlink(socketPath) }
 
         let request = try signRequest(for: keyManager, data: Data("order".utf8))
         offMain {
@@ -161,7 +164,7 @@ final class RequestHandlingTests: XCTestCase {
         let keyManager = SlowMockKeyManager()
         let server = AgentServer(socketPath: socketPath, keyManager: keyManager, auditLog: scratchAuditLog())
         try server.start()
-        defer { server.listener?.cancel(); unlink(socketPath) }
+        defer { server.stop(); unlink(socketPath) }
 
         let request = try signRequest(for: keyManager, data: Data("sign me".utf8))
         offMain {
@@ -184,7 +187,7 @@ final class RequestHandlingTests: XCTestCase {
         let socketPath = "/tmp/ppk-\(UUID().uuidString.prefix(8)).sock"
         let server = AgentServer(socketPath: socketPath, keyManager: MockKeyManager(), auditLog: scratchAuditLog())
         try server.start()
-        defer { server.listener?.cancel(); unlink(socketPath) }
+        defer { server.stop(); unlink(socketPath) }
 
         offMain {
             let client = try RawAgentClient(path: socketPath)
