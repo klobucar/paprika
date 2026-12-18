@@ -19,5 +19,5 @@ updates:
         patterns:
           - "github/codeql-action*"
     commit-message:
-      prefix: "chore(deps)"
+      prefix: "chore"
       include: "scope"
