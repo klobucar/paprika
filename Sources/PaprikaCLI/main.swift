@@ -1,5 +1,7 @@
 import PaprikaCore
+import PaprikaUI
 import ArgumentParser
+import AppKit
 import Foundation
 import CryptoKit
 import Security
@@ -35,14 +37,45 @@ struct RuntimeError: Error, CustomStringConvertible {
 // Bundle.main.executableURL is always nil for SPM CLI binaries, so we
 // use _NSGetExecutablePath — the canonical Darwin syscall for this.
 private func currentExecutablePath() -> String {
+    let raw = launchPath()
+    return (try? FileManager.default.destinationOfSymbolicLink(atPath: raw)) ?? raw
+}
+
+/// The path this process was started from, exactly as it was given.
+private func launchPath() -> String {
     var size: UInt32 = 0
     _ = _NSGetExecutablePath(nil, &size)
     var buffer = [CChar](repeating: 0, count: Int(size))
     guard _NSGetExecutablePath(&buffer, &size) == 0 else {
         return CommandLine.arguments[0]
     }
-    let raw = String(cString: buffer)
-    return (try? FileManager.default.destinationOfSymbolicLink(atPath: raw)) ?? raw
+    return String(cString: buffer)
+}
+
+/// Start this process again from its real path if it was reached through
+/// a symlink anywhere along the way.
+///
+/// An app started through a symlink can't be registered with
+/// LaunchServices: AppKit prints "sandbox_extension_issue_file_to_process
+/// failed … Operation not permitted" and carries on without. SwiftPM's
+/// .build/release is a symlink, so a development build is nearly always
+/// started that way. exec keeps the process ID, so launchd and the shell
+/// notice nothing.
+private func restartFromRealPathIfSymlinked() {
+    let marker = "PAPRIKA_RESTARTED_FROM_REAL_PATH"
+    guard getenv(marker) == nil else { return }   // once only, whatever happens
+    let started = launchPath()
+    guard let resolved = realpath(started, nil) else { return }
+    defer { free(resolved) }
+    guard String(cString: resolved) != started else { return }
+
+    setenv(marker, "1", 1)
+    var argv: [UnsafeMutablePointer<CChar>?] = [strdup(resolved)]
+    argv += CommandLine.arguments.dropFirst().map { strdup($0) }
+    argv.append(nil)
+    execv(resolved, argv)
+    // exec failed. The agent still works from here; it only goes unregistered.
+    unsetenv(marker)
 }
 
 struct Generate: ParsableCommand {
@@ -183,6 +216,7 @@ struct Serve: ParsableCommand {
     )
 
     func run() throws {
+        restartFromRealPathIfSymlinked()
         try CodeSignatureCheck.requireTeamIdentifier()
 
         let socketDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".paprika")
@@ -208,8 +242,17 @@ struct Serve: ParsableCommand {
 
         let socketPath = socketDir.appendingPathComponent("agent.sock").path
 
+        // Sign requests are shown in a window of Paprika's own, which needs
+        // an app on the main thread. An accessory app has no Dock icon and
+        // no menu bar. Outside a login session (over ssh, say) there is no
+        // screen to put a window on, and the agent runs as it did before
+        // it had one.
+        let app: NSApplication? = CGSessionCopyCurrentDictionary() == nil ? nil : .shared
+        app?.setActivationPolicy(.accessory)
+
         let keyManager = KeyManager()
-        let server = AgentServer(socketPath: socketPath, keyManager: keyManager)
+        let server = AgentServer(socketPath: socketPath, keyManager: keyManager,
+                                 approver: app == nil ? nil : ApprovalWindow())
 
         try server.start()
 
@@ -233,6 +276,8 @@ struct Serve: ParsableCommand {
         intSource.resume()
 
         withExtendedLifetime((termSource, intSource)) {
+            // Both serve the main queue, where the signal handlers run.
+            if let app { app.run() }
             dispatchMain()
         }
     }
