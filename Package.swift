@@ -29,9 +29,12 @@ let package = Package(
         ),
         // The approval window. Apart from PaprikaCore so that the agent's
         // protocol and key handling build, and are tested, without AppKit.
+        // The logo is compiled in rather than bundled: the agent ships as
+        // one binary, with no resource bundle to go missing beside it.
         .target(
             name: "PaprikaUI",
-            dependencies: ["PaprikaCore"]
+            dependencies: ["PaprikaCore"],
+            resources: [.embedInCode("Resources/PaprikaLogo.png")]
         ),
         .executableTarget(
             name: "paprika",

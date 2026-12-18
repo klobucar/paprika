@@ -105,7 +105,6 @@ private final class ApprovalSession {
         let view = ApprovalView(
             request: request,
             requesterIcon: request.requester?.appBundlePath.map { NSWorkspace.shared.icon(forFile: $0) },
-            agentIcon: Self.bundleIcon(),
             glyph: glyph,
             deny: { [weak self] in self?.finish(.denied("denied in the approval window")) })
 
@@ -148,15 +147,6 @@ private final class ApprovalSession {
         if Self.current === self { Self.current = nil }
         if let error { logger.info("request \(String(describing: error), privacy: .public)") }
         completion(error)
-    }
-
-    /// This app's icon, if its bundle declares one. Paprika is often run
-    /// from a bare bundle with none, and the generic app icon says less
-    /// than the drawn key does.
-    private static func bundleIcon() -> NSImage? {
-        let info = Bundle.main.infoDictionary
-        guard info?["CFBundleIconFile"] != nil || info?["CFBundleIconName"] != nil else { return nil }
-        return NSApp.applicationIconImage
     }
 }
 

@@ -11,14 +11,13 @@ struct ApprovalView: View {
     let request: SignApprovalRequest
     /// The requesting app's icon, if it runs under an app.
     let requesterIcon: NSImage?
-    /// This app's own icon, if its bundle has one.
-    let agentIcon: NSImage?
     /// The Touch ID glyph, already paired with the request's context.
     let glyph: NSView
     let deny: () -> Void
 
     static let width: CGFloat = 420
-    private static let paprika = Color(red: 0.80, green: 0.16, blue: 0.12)
+    /// Paprika's logo, compiled into the binary.
+    private static let logo = NSImage(data: Data(PackageResources.PaprikaLogo_png))
 
     var body: some View {
         VStack(spacing: 20) {
@@ -45,13 +44,7 @@ struct ApprovalView: View {
                 }
             }
             connector
-            tile {
-                if let agentIcon {
-                    Image(nsImage: agentIcon).resizable().interpolation(.high)
-                } else {
-                    symbolTile("key.horizontal.fill", background: Self.paprika)
-                }
-            }
+            tile { logoTile }
         }
         .accessibilityHidden(true)
     }
@@ -72,7 +65,23 @@ struct ApprovalView: View {
             .padding(4)
     }
 
-    /// Deliberately not a tick: nothing here vouches for the requester.
+    /// The logo is a plain square; give it an app icon's corners and edge.
+    @ViewBuilder private var logoTile: some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        if let logo = Self.logo {
+            Image(nsImage: logo)
+                .resizable()
+                .interpolation(.high)
+                .clipShape(shape)
+                .overlay { shape.strokeBorder(.primary.opacity(0.12), lineWidth: 0.5) }
+                .padding(4)
+        } else {
+            symbolTile("key.horizontal.fill", background: Color(red: 0.80, green: 0.16, blue: 0.12))
+        }
+    }
+
+    /// Deliberately not a tick: it says who is asking whom, not that the
+    /// request is one to approve.
     private var connector: some View {
         HStack(spacing: 5) {
             ForEach(0..<3, id: \.self) { _ in
