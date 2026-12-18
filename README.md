@@ -14,7 +14,7 @@
 
 Paprika is a command-line SSH agent for macOS. By default, it creates a P-384 private key in your Mac's Secure Enclave. The key stays there, and each signature requires Touch ID. You can use the same key to log in to a server, push to GitHub, or sign a Git commit.
 
-Paprika also supports P-256 enclave keys and an optional [post-quantum key](#post-quantum-keys) that signs in software. It records signing requests in a hash-chained audit log.
+Paprika also supports P-256 enclave keys and an optional [post-quantum key](docs/key-types.md#post-quantum-keys) that signs in software. It records signing requests in a hash-chained audit log.
 
 Paprika works with OpenSSH clients, including Git and rsync when they use OpenSSH. Clients with their own SSH implementation need to support the SSH agent protocol. You'll need to be at your Mac to approve each signature. For a menu bar app with a similar workflow, see [Secretive](https://github.com/maxgoedjen/secretive).
 
@@ -32,29 +32,15 @@ Before you begin, you'll need all three of the following.
 
 ### Build and sign the app
 
-1. Build the release binary.
+Build the release binary.
 
-   ```sh
-   git clone --recurse-submodules https://github.com/klobucar/paprika.git
-   cd paprika
-   swift build -c release
-   ```
+```sh
+git clone --recurse-submodules https://github.com/klobucar/paprika.git
+cd paprika
+swift build -c release
+```
 
-   The ML-DSA-44 code is [mldsa-native](https://github.com/pq-code-package/mldsa-native), a git submodule in `Sources/CMLDSA44` pinned to a release. If you cloned without `--recurse-submodules`, run `git submodule update --init` before building.
-
-2. Create a throwaway macOS app in Xcode with the bundle identifier `com.paprika.agent`. Select your development team, enable Keychain Sharing, and build the app (⌘B). Look for the generated development provisioning profile in `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`.
-
-3. Put `.build/release/paprika` in `Paprika.app/Contents/MacOS/`. In `Contents/Info.plist`, set `CFBundleExecutable` to `paprika`, `CFBundleIdentifier` to `com.paprika.agent`, and `CFBundlePackageType` to `APPL`. Copy the provisioning profile to `Contents/embedded.provisionprofile`.
-
-4. Create a `local-entitlements.plist` that matches the profile. Use your team ID for `com.apple.developer.team-identifier` and `TEAMID.com.paprika.agent` for both `com.apple.application-identifier` and the entry in the `keychain-access-groups` array. Set `com.apple.security.get-task-allow` to true for the development build. Substitute your signing identity below.
-
-   ```sh
-   codesign --force --sign "Apple Development: YOUR NAME" \
-     --entitlements local-entitlements.plist --options runtime --timestamp Paprika.app
-   ./Paprika.app/Contents/MacOS/paprika --help
-   ```
-
-macOS uses the profile to authorize the keychain access group. The development build runs on Macs covered by the profile.
+Then sign the binary as `Paprika.app` with your developer identity. macOS authorizes the app's keychain access group through a provisioning profile, so signing takes a few manual steps. Follow [Build and sign the app](docs/building.md).
 
 ### Start the agent
 
@@ -147,55 +133,18 @@ Run `paprika help COMMAND` for the options of any command.
 | `paprika generate NAME --curve p256` | `ecdsa-sha2-nistp256` | Secure Enclave |
 | `paprika generate NAME --pq` | `ssh-mldsa44-ed25519` | Software, wrapped by the Secure Enclave |
 
-### P-384 compatibility
+- **P-384 in the enclave is undocumented.** Apple documents only P-256 there, and Paprika was tested on macOS 27 only. Use `--curve p256` for a server that doesn't accept P-384. Paprika never falls back to a software key. See [P-384 compatibility](docs/key-types.md#p-384-compatibility).
+- **A `--pq` key signs in software.** Servers and verifiers need OpenSSH 10.6 or later, and the private key is in the agent's memory while it signs. See [Post-quantum keys](docs/key-types.md#post-quantum-keys).
 
-P-384 is the default because the NSA's December 2026 advisory lists elliptic curves other than P-384 and P-521 for replacement. Use `--curve p256` for a server that doesn't accept P-384. Keys you generated before this change are P-256 and keep working.
-
-> **Note:** Apple doesn't document P-384 in the Secure Enclave. Its documentation and CryptoKit list only P-256 for elliptic curves. On macOS 27 the Security framework creates P-384 keys that report the Secure Enclave token and refuse export, and Paprika relies on that. It was tested on macOS 27 only.
-
-If your Mac's enclave can't create a P-384 key, `generate` says so and offers a P-256 enclave key instead. In a terminal it asks first. In a script it creates nothing and exits with an error that names `--curve p256`. It never falls back to a software key.
-
-If a macOS update ever removes P-384 from the enclave, existing P-384 keys stop signing and can't be recovered or converted. Paprika reports this when the key is asked to sign and in `paprika status --keys`. Keep a second way into any account that matters, as you would for any key that can't be backed up.
-
-### Post-quantum keys
-
-A `--pq` key combines ML-DSA-44 and Ed25519. Servers and signature verifiers need OpenSSH 10.6 or later to use this hybrid key. The Secure Enclave protects the stored key, but both algorithms run in software when you sign.
-
-**At rest**, the keychain holds an encrypted record that only Paprika can read. Decrypting it requires Touch ID and an ML-KEM-1024 key held in the Secure Enclave. A copy of the encrypted record alone cannot be used to sign.
-
-**During signing**, Touch ID authorizes Paprika to decrypt the private key into the agent's memory. Malware with access to that memory could copy the key and use it later without another Touch ID approval. Paprika wipes the key after signing, but Swift and CryptoKit may retain copies beyond its reach.
-
-Paprika explains this risk when you generate a `--pq` key, identifies these keys in `paprika status --keys`, and logs a warning each time one signs.
-
-P-384 keeps the private key inside the enclave but is vulnerable to a sufficiently powerful quantum computer. The hybrid key offers post-quantum protection at the cost of exposing the private key in memory during signing. Moving hybrid signing into the enclave would require Apple to support both ML-DSA-44 and Ed25519. Another path would be for SSH to support ML-DSA-65 or ML-DSA-87, which the enclave already supports.
-
-### What the Secure Enclave can hold
-
-The table shows algorithm support on macOS 27. Paprika offers the three key types listed above.
-
-| Algorithm | In enclave | SSH / Git |
-|---|---|---|
-| P-256 | yes | yes |
-| P-384 | yes (undocumented) | yes |
-| P-224 | no | no |
-| P-521 | no | yes |
-| Ed25519 | no | yes |
-| RSA | no | yes |
-| ML-DSA-44 | no | yes (hybrid) |
-| ML-DSA-65 | yes | no |
-| ML-DSA-87 | yes | no |
-| ML-KEM-768 | yes | n/a |
-| ML-KEM-1024 | yes | n/a |
+[Key types in detail](docs/key-types.md) also lists what the Secure Enclave can hold.
 
 ## Threat model
 
-Paprika generates ECDSA P-384 and P-256 keys inside the Secure Enclave. The private key is tied to that Mac and can't be exported or backed up. Each signing request gets a fresh authentication context. A `--pq` key is the exception: it signs in software, with the limits described in [Post-quantum keys](#post-quantum-keys). If your enrolled fingerprints change, you'll need to generate new keys and replace the public keys wherever you registered them.
+- **Enclave keys stay in the enclave.** A P-384 or P-256 private key is tied to your Mac and can't be exported or backed up. A `--pq` key is the exception: it signs in software.
+- **Each signature needs Touch ID.** One approval covers one signature. Paprika draws the window, and macOS and the Secure Enclave check your fingerprint.
+- **Any process running as you can ask the agent to sign.** Decline requests you didn't expect. The window names the requester as a hint, and Paprika never allows or refuses a request because of it.
 
-The agent listens on a local Unix socket at `~/.paprika/agent.sock`. It checks ownership of the socket directory, sets directory permissions to `0700` and socket permissions to `0600`, and caps incoming messages at 256 KiB.
-
-A process running as you can still ask the agent to sign. Decline requests you didn't expect. The window names the requester from the connecting process and its parents. It shows an app's own name and icon only when the app's signature is from Apple, the App Store, or an identified developer. Anything else is listed by its file name, with a plain icon. Treat all of it as a hint: a process running as you can call itself `ssh`, run the real one, or have a genuine app run it. Paprika never allows or refuses a request because of it.
-
-The window is Paprika's, but the approval isn't. Your fingerprint goes from the sensor to macOS, and the Secure Enclave checks it before it signs. One approval covers one signature. Paprika assumes macOS and the Secure Enclave are trusted. For vulnerability reports, see the [security policy](SECURITY.md).
+Paprika assumes macOS and the Secure Enclave are trusted. Read the full [threat model](docs/threat-model.md). For vulnerability reports, see the [security policy](SECURITY.md).
 
 ## Credits
 

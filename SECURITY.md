@@ -48,11 +48,11 @@ Out of scope:
 
 - Issues with Apple's Secure Enclave firmware, `CryptoKit`, or the `Security` framework — report those to Apple
 - Attacks that require an attacker to already control your user account or present your biometry to the sensor
-- A post-quantum (`--pq`) private key being readable in the agent's memory while it signs. This is a documented limit of those keys; see **Post-quantum keys** in the README
+- A post-quantum (`--pq`) private key being readable in the agent's memory while it signs. This is a documented limit of those keys; see [Post-quantum keys](docs/key-types.md#post-quantum-keys)
 - Flaws in mldsa-native itself — report those to the [mldsa-native project](https://github.com/pq-code-package/mldsa-native)
 - Missing CI/CD security hardening (these are tracked as normal issues)
 
-See the **Threat model** section of the README for the full model.
+See the [threat model](docs/threat-model.md) for the full model.
 
 ## Disclosure Timeline
 
