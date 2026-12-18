@@ -12,6 +12,12 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # The CodeQL steps refuse to run at different versions, so a pull
+    # request that updates only one of them fails. Update them together.
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
     commit-message:
       prefix: "chore(deps)"
       include: "scope"
