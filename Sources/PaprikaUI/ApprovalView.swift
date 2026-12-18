@@ -9,7 +9,8 @@ import SwiftUI
 /// `Text` would read a process named `[x](https://…)` as Markdown.
 struct ApprovalView: View {
     let request: SignApprovalRequest
-    /// The requesting app's icon, if it runs under an app.
+    /// The requesting app's icon, if it runs under an app whose signature
+    /// checks out. Anything else gets a drawn glyph.
     let requesterIcon: NSImage?
     /// The Touch ID glyph, already paired with the request's context.
     let glyph: NSView

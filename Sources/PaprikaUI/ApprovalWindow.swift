@@ -104,7 +104,7 @@ private final class ApprovalSession {
         let glyph = LAAuthenticationView(context: context, controlSize: .small)
         let view = ApprovalView(
             request: request,
-            requesterIcon: request.requester?.appBundlePath.map { NSWorkspace.shared.icon(forFile: $0) },
+            requesterIcon: Self.image(for: request.requester?.appIcon),
             glyph: glyph,
             deny: { [weak self] in self?.finish(.denied("denied in the approval window")) })
 
@@ -132,6 +132,16 @@ private final class ApprovalSession {
         }
         RunLoop.main.add(watch, forMode: .common)
         self.watch = watch
+    }
+
+    /// Both sources are ones `AppVerifier` has cleared: nothing reaches
+    /// an image decoder here that the app's signer didn't ship.
+    private static func image(for icon: AppIcon?) -> NSImage? {
+        switch icon {
+        case .file(let data): NSImage(data: data)
+        case .systemApp(let path): NSWorkspace.shared.icon(forFile: path)
+        case nil: nil
+        }
     }
 
     /// Nil means approved. Only the first call counts.

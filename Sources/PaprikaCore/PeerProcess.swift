@@ -1,22 +1,34 @@
 import Darwin
+import Foundation
+
+/// Where the requesting app's icon may be read from. Either way it is
+/// what the app's signer shipped, and can't have been swapped since.
+public enum AppIcon: Equatable, Sendable {
+    /// An icon file's bytes, already matched against the app's signature.
+    case file(Data)
+    /// An app on the sealed system volume, to ask the system about.
+    case systemApp(path: String)
+}
 
 /// What asked the agent to sign: "git → ssh in iTerm". Informational
-/// only. Anything running as the user can call itself ssh (or exec
-/// /usr/bin/ssh), or sit in a folder named Terminal.app, so nothing is
+/// only. Anything running as the user can call itself ssh, or run the
+/// real /usr/bin/ssh or a genuine app, so nothing is
 /// allowed or refused on the strength of it.
 public struct Requester: Equatable, Sendable, CustomStringConvertible {
     /// The connecting program and, unless that was a shell, the program
-    /// that ran it, outermost first: ["git", "ssh"].
+    /// that ran it, outermost first: ["git", "ssh"]. A tool that came in
+    /// an app bundle but isn't shown as the app leads the list.
     public let programs: [String]
-    /// The app those run under, if any: "iTerm".
+    /// The app those run under, if any: "iTerm". Only ever an app whose
+    /// signature checks out; see `AppVerifier`.
     public let appName: String?
-    /// That app's bundle, for its icon.
-    public let appBundlePath: String?
+    /// That app's icon, when there is a safe place to read it from.
+    public let appIcon: AppIcon?
 
-    public init(programs: [String], appName: String? = nil, appBundlePath: String? = nil) {
+    public init(programs: [String], appName: String? = nil, appIcon: AppIcon? = nil) {
         self.programs = programs
         self.appName = appName
-        self.appBundlePath = appBundlePath
+        self.appIcon = appIcon
     }
 
     /// The one name to call the requester by: the app, or else the
@@ -80,14 +92,32 @@ enum PeerProcess {
     /// The peer and, unless it's a shell, the program that ran it, then
     /// the app the chain runs under, if any. Names are made prompt-safe:
     /// a program can call itself anything. Nil for an empty chain.
-    static func requester(_ chain: [Process]) -> Requester? {
-        var programs: [String] = []
+    ///
+    /// Only a bundle that `verify` vouches for, and that has an icon to
+    /// show, counts as the app. The nearest bundle that doesn't (a
+    /// command-line tool shipped in a bundle, or a folder merely named
+    /// like an app) is listed as one more program, outermost, and the
+    /// search for the app goes on past it:
+    /// "Claude Code → git → ssh-keygen in Terminal".
+    static func requester(_ chain: [Process],
+                          verify: (String) -> AppIdentity? = AppVerifier.shared.identity(ofBundle:)) -> Requester? {
+        var programs: [String] = []   // nearest first
         var collecting = true
-        var app: (name: String, bundle: String)?
+        var wrapper: String?
+        var app: AppIdentity?
         for process in chain {
             if let bundle = appBundle(process.path) {
-                app = (AgentServer.promptSafe(bundle.name, limit: 32), bundle.path)
-                break
+                let identity = verify(bundle.path)
+                if let identity, identity.hasIcon {
+                    app = identity
+                    break
+                }
+                if wrapper == nil {
+                    wrapper = identity?.name ?? AgentServer.promptSafe(bundle.name, limit: 32)
+                }
+                // Anything further out ran the wrapper, not the peer.
+                collecting = false
+                continue
             }
             guard collecting else { continue }
             if !programs.isEmpty && shells.contains(process.name) {
@@ -97,13 +127,15 @@ enum PeerProcess {
             programs.append(AgentServer.promptSafe(process.name, limit: 32))
             collecting = programs.count < 2
         }
-        guard !programs.isEmpty || app != nil else { return nil }
-        return Requester(programs: programs.reversed(), appName: app?.name, appBundlePath: app?.bundle)
+        let names = (wrapper.map { [$0] } ?? []) + programs.reversed()
+        guard !names.isEmpty || app != nil else { return nil }
+        return Requester(programs: names, appName: app?.name, appIcon: app?.icon)
     }
 
     /// "git → ssh in iTerm", or nil for an empty chain.
-    static func describe(_ chain: [Process]) -> String? {
-        requester(chain)?.description
+    static func describe(_ chain: [Process],
+                         verify: (String) -> AppIdentity? = AppVerifier.shared.identity(ofBundle:)) -> String? {
+        requester(chain, verify: verify)?.description
     }
 
     /// "iTerm" and /Applications/iTerm.app for
