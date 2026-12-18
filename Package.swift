@@ -23,9 +23,12 @@ let package = Package(
             exclude: ["mldsa-native", "VENDORED.md", "paprika_mldsa44_config.h"],
             cSettings: [.headerSearchPath(".")]
         ),
+        // Records the commit each build comes from. See BuildVersion.
+        .plugin(name: "RecordCommit", capability: .buildTool()),
         .target(
             name: "PaprikaCore",
-            dependencies: ["CMLDSA44"]
+            dependencies: ["CMLDSA44"],
+            plugins: ["RecordCommit"]
         ),
         // The approval window. Apart from PaprikaCore so that the agent's
         // protocol and key handling build, and are tested, without AppKit.

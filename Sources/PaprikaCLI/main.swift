@@ -23,6 +23,7 @@ struct Paprika: ParsableCommand {
 
               export SSH_AUTH_SOCK="$HOME/.paprika/agent.sock"
             """,
+        version: BuildVersion.current,
         subcommands: [Generate.self, Delete.self, Serve.self, Install.self, Uninstall.self, Status.self, Show.self, GitSetup.self]
     )
 }
@@ -369,6 +370,7 @@ struct Status: ParsableCommand {
 
         // --- binary identity ---
         print("=== binary ===")
+        print("  version:        \(BuildVersion.current)")
         if let team = try? CodeSignatureCheck.requireTeamIdentifier() {
             print("  code signature: valid, team \(team)")
         } else {
