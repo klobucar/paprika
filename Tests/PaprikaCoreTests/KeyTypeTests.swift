@@ -12,8 +12,8 @@ struct ToolResult {
 }
 
 extension XCTestCase {
-    /// Run a tool without blocking the main queue, which AgentServer's
-    /// listener needs in order to accept the tool's connection.
+    /// Run a tool under a timeout, so one that never exits fails the test
+    /// instead of hanging it.
     func runTool(_ path: String, _ arguments: [String], environment: [String: String] = [:],
                  input: Data? = nil, timeout: TimeInterval = 20) throws -> ToolResult {
         let process = Process()
@@ -53,7 +53,7 @@ extension XCTestCase {
         let server = AgentServer(socketPath: socketPath, keyManager: keyManager, auditLog: scratchAuditLog())
         try server.start()
         addTeardownBlock {
-            server.listener?.cancel()
+            server.stop()
             unlink(socketPath)
         }
         return socketPath

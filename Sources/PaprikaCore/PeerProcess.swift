@@ -1,0 +1,131 @@
+import Darwin
+
+/// What asked the agent to sign: "git → ssh in iTerm". Informational
+/// only. Anything running as the user can call itself ssh (or exec
+/// /usr/bin/ssh), or sit in a folder named Terminal.app, so nothing is
+/// allowed or refused on the strength of it.
+public struct Requester: Equatable, Sendable, CustomStringConvertible {
+    /// The connecting program and, unless that was a shell, the program
+    /// that ran it, outermost first: ["git", "ssh"].
+    public let programs: [String]
+    /// The app those run under, if any: "iTerm".
+    public let appName: String?
+    /// That app's bundle, for its icon.
+    public let appBundlePath: String?
+
+    public init(programs: [String], appName: String? = nil, appBundlePath: String? = nil) {
+        self.programs = programs
+        self.appName = appName
+        self.appBundlePath = appBundlePath
+    }
+
+    /// The one name to call the requester by: the app, or else the
+    /// outermost program, which is the one the user ran.
+    public var displayName: String? { appName ?? programs.first }
+
+    public var description: String {
+        let who = programs.joined(separator: " → ")
+        switch (who.isEmpty, appName) {
+        case (false, let app?): return "\(who) in \(app)"
+        case (false, nil): return who
+        case (true, let app?): return app
+        case (true, nil): return ""
+        }
+    }
+}
+
+/// Finds the process on the other end of an agent connection.
+enum PeerProcess {
+    struct Process: Equatable {
+        let name: String
+        let path: String
+    }
+
+    /// PID of the process that connected this Unix socket, or nil.
+    static func pid(ofSocket fd: Int32) -> pid_t? {
+        var pid: pid_t = 0
+        var len = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0, pid > 0 else { return nil }
+        return pid
+    }
+
+    /// `pid` and its ancestors, nearest first, stopping before launchd.
+    static func ancestry(of pid: pid_t, limit: Int = 16) -> [Process] {
+        var chain: [Process] = []
+        var pid = pid
+        while pid > 1, chain.count < limit {
+            // The short form, not PROC_PIDTBSDINFO: the full one is refused
+            // for other users' processes, such as the root-owned login(1)
+            // between a terminal and its shell.
+            var info = proc_bsdshortinfo()
+            let size = Int32(MemoryLayout<proc_bsdshortinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, size) == size else { break }
+            let path = executablePath(pid)
+            let comm = withUnsafeBytes(of: info.pbsi_comm) {
+                String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+            }
+            let name = path.split(separator: "/").last.map(String.init) ?? comm
+            chain.append(Process(name: name, path: path))
+            pid = pid_t(info.pbsi_ppid)
+        }
+        return chain
+    }
+
+    /// Shells and session wrappers say nothing about what asked to sign.
+    static let shells: Set<String> = [
+        "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "xonsh", "elvish",
+        "login", "sudo", "su", "tmux", "screen",
+    ]
+
+    /// The peer and, unless it's a shell, the program that ran it, then
+    /// the app the chain runs under, if any. Names are made prompt-safe:
+    /// a program can call itself anything. Nil for an empty chain.
+    static func requester(_ chain: [Process]) -> Requester? {
+        var programs: [String] = []
+        var collecting = true
+        var app: (name: String, bundle: String)?
+        for process in chain {
+            if let bundle = appBundle(process.path) {
+                app = (AgentServer.promptSafe(bundle.name, limit: 32), bundle.path)
+                break
+            }
+            guard collecting else { continue }
+            if !programs.isEmpty && shells.contains(process.name) {
+                collecting = false
+                continue
+            }
+            programs.append(AgentServer.promptSafe(process.name, limit: 32))
+            collecting = programs.count < 2
+        }
+        guard !programs.isEmpty || app != nil else { return nil }
+        return Requester(programs: programs.reversed(), appName: app?.name, appBundlePath: app?.bundle)
+    }
+
+    /// "git → ssh in iTerm", or nil for an empty chain.
+    static func describe(_ chain: [Process]) -> String? {
+        requester(chain)?.description
+    }
+
+    /// "iTerm" and /Applications/iTerm.app for
+    /// /Applications/iTerm.app/Contents/MacOS/iTerm2. Only an app's own
+    /// executable counts: Xcode's git, under Contents/Developer, is a
+    /// tool, not Xcode. Nested helper apps name their outer app.
+    static func appBundle(_ path: String) -> (name: String, path: String)? {
+        guard path.contains(".app/Contents/MacOS/") else { return nil }
+        var bundle = ""
+        for component in path.split(separator: "/") {
+            bundle += "/" + component
+            if component.hasSuffix(".app") {
+                return (String(component.dropLast(4)), bundle)
+            }
+        }
+        return nil
+    }
+
+    private static func executablePath(_ pid: pid_t) -> String {
+        // PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN) isn't visible to Swift.
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }
+        return String(cString: buffer)
+    }
+}

@@ -102,6 +102,18 @@ public enum SSHKeyFormat {
         return "\(keyType) \(blob.base64EncodedString())"
     }
 
+    /// "ECDSA P-384" for a public key blob: the key type in words, or the
+    /// SSH key type itself if it isn't one of Paprika's.
+    public static func keyTypeName(blob: Data) -> String {
+        var reader = SSHReader(data: blob)
+        guard let keyType = try? reader.readString() else { return "Unknown key type" }
+        if let curve = ECCurve.allCases.first(where: { $0.sshKeyType == keyType }) {
+            return "ECDSA \(curve.displayName)"
+        }
+        if keyType == MLDSA44Ed25519.sshKeyType { return "ML-DSA-44 + Ed25519" }
+        return AgentServer.promptSafe(keyType)
+    }
+
     /// OpenSSH-style "SHA256:..." fingerprint of a public key blob.
     public static func fingerprint(blob: Data) -> String {
         let digest = Data(SHA256.hash(data: blob)).base64EncodedString()
