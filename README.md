@@ -80,7 +80,7 @@ paprika show github | pbcopy
 
 Paste the public key into your Git host's SSH key settings or add it to a server's `~/.ssh/authorized_keys`. Then use `ssh` or `git push` as usual. To print the key's SHA-256 fingerprint, run `paprika show github --fingerprint`.
 
-When the client requests a signature, Paprika shows the request in a window: which app asked and through which programs (for example, Terminal via `git → ssh`), what the signature is for, and which key it would use. Click the list of programs to see each one on its own line. Touch the Touch ID sensor to approve, or choose Deny. If Touch ID can't run in the window, such as with the lid closed and no Touch ID keyboard, the system Touch ID dialog asks instead.
+When the client requests a signature, Paprika shows the request in a window: which app asked and through which programs (for example, Terminal via `git → ssh`), what the signature is for, and which key it would use. Click the list of programs to see each one on its own line. For an SSH login, the window also names the server, as your `known_hosts` file has it. A server that isn't in `known_hosts` is shown by its host key's fingerprint. Touch the Touch ID sensor to approve, or choose Deny. If Touch ID can't run in the window, such as with the lid closed and no Touch ID keyboard, the system Touch ID dialog asks instead.
 
 ### Sign Git commits
 
@@ -96,7 +96,7 @@ Add `--global` to apply the Git settings across repos. You can leave out the key
 
 ### Use your key from a remote machine
 
-Connect with `ssh -A minimac` from the Mac running Paprika. SSH and Git commands on the remote machine can use the forwarded agent, and the request appears on your Mac, where it names your local `ssh` as the requester.
+Connect with `ssh -A minimac` from the Mac running Paprika. SSH and Git commands on the remote machine can use the forwarded agent, and the request appears on your Mac, where it names your local `ssh` as the requester and the server the agent was forwarded through.
 
 Forward your agent only to hosts you trust. A privileged process on the remote host can send signing requests through the forwarded socket while the session is open. Those requests still prompt for Touch ID. If the remote machine is just a hop on the way to another host, use `ssh -J` to connect through it without forwarding the agent.
 

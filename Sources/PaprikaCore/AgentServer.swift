@@ -59,6 +59,9 @@ public class AgentServer {
     /// to the system Touch ID dialog.
     private let approver: SignApprover?
 
+    /// Names the server a login is for, from its host key.
+    private let knownHosts: KnownHosts
+
     /// The listening socket is plain POSIX rather than Network.framework,
     /// which keeps the descriptor to itself: naming the process that asked
     /// to sign needs getsockopt(LOCAL_PEERPID) on each connection.
@@ -95,6 +98,8 @@ public class AgentServer {
         /// The peer has closed. Its queued sign requests are dropped:
         /// nobody is waiting for those Touch ID prompts any more.
         var gone = false              // guarded by server lock
+        /// The connections this client has said it is signing for.
+        var bindings = SessionBindings()  // work queue only
 
         init(fd: Int32, peerPID: pid_t?) {
             self.fd = fd
@@ -112,11 +117,12 @@ public class AgentServer {
     }
 
     public init(socketPath: String, keyManager: KeyManager, auditLog: AuditLog = .default(),
-                approver: SignApprover? = nil) {
+                approver: SignApprover? = nil, knownHosts: KnownHosts = .user()) {
         self.socketPath = socketPath
         self.keyManager = keyManager
         self.auditLog = auditLog
         self.approver = approver
+        self.knownHosts = knownHosts
     }
 
     public func start() throws {
@@ -410,6 +416,8 @@ public class AgentServer {
                 try handleRequestIdentities(client)
             case 13: // SSH2_AGENTC_SIGN_REQUEST
                 try handleSignRequest(reader: &reader, client: client)
+            case 27: // SSH_AGENTC_EXTENSION
+                handleExtension(reader: &reader, client: client)
             default:
                 sendFailure(to: client)
             }
@@ -420,6 +428,7 @@ public class AgentServer {
     }
 
     private static let failure = Data([5])   // SSH_AGENT_FAILURE
+    private static let success = Data([6])   // SSH_AGENT_SUCCESS
 
     private func sendFailure(to client: Client) {
         send(Self.failure, to: client)
@@ -484,6 +493,23 @@ public class AgentServer {
         send(writer.data, to: client)
     }
 
+    /// The one extension Paprika takes is ssh saying which server a
+    /// connection is to. ssh carries on without it if this fails, and the
+    /// login's host then goes unnamed.
+    private func handleExtension(reader: inout SSHReader, client: Client) {
+        guard (try? reader.readString()) == SessionBinding.extensionName else {
+            sendFailure(to: client)
+            return
+        }
+        do {
+            try client.bindings.add(SessionBinding(reader: &reader))
+            send(Self.success, to: client)
+        } catch {
+            logger.info("session-bind refused: \(String(describing: error), privacy: .public)")
+            sendFailure(to: client)
+        }
+    }
+
     private func handleSignRequest(reader: inout SSHReader, client: Client) throws {
         let keyBlob = try reader.readData()
         let dataToSign = try reader.readData()
@@ -520,8 +546,15 @@ public class AgentServer {
         }
 
         let purpose = SignPurpose(dataToSign: dataToSign)
+        let destination: SignDestination?
+        do {
+            destination = try self.destination(of: dataToSign, client: client)
+        } catch {
+            logger.notice("refusing to sign: \(String(describing: error), privacy: .public)")
+            return Self.failure
+        }
         let requester = client.peerPID.flatMap { PeerProcess.requester(PeerProcess.ancestry(of: $0)) }
-        var reason = purpose.reason
+        var reason = purpose.reason + (destination?.reasonSuffix ?? "")
         if let requester { reason += ", from \(requester)" }
 
         // Last look before prompting: a client that sent its request and
@@ -545,13 +578,14 @@ public class AgentServer {
 
         if let approver {
             let request = SignApprovalRequest(
-                action: purpose.action,
+                action: purpose.action(to: destination?.host),
                 reason: reason,
                 keyName: Self.promptSafe(keyName),
                 keyType: SSHKeyFormat.keyTypeName(blob: keyBlob),
                 keyInEnclave: !postQuantum,
                 fingerprint: SSHKeyFormat.fingerprint(blob: keyBlob),
-                requester: requester)
+                requester: requester,
+                destination: destination)
             do {
                 try approver.approve(request, context: authentication) { [lock] in
                     lock.withLock { client.gone }
@@ -587,6 +621,18 @@ public class AgentServer {
         responseWriter.write(UInt8(14)) // SSH2_AGENT_SIGN_RESPONSE
         responseWriter.write(signature)
         return responseWriter.data
+    }
+
+    /// Where a signature is headed, from the connections the client has
+    /// bound. Nil when there is nothing to say: not a login, and not from
+    /// a forwarded agent. Throws if a login contradicts its own binding.
+    /// Call only while holding up the client's work queue.
+    private func destination(of dataToSign: Data, client: Client) throws -> SignDestination? {
+        let login = UserAuthRequest(dataToSign: dataToSign)
+        let route = try client.bindings.route(for: login)
+        guard login != nil || !route.forwardedThrough.isEmpty else { return nil }
+        return SignDestination(isLogin: login != nil, host: route.host.map(knownHosts.host(for:)),
+                               forwardedThrough: route.forwardedThrough.map(knownHosts.host(for:)))
     }
 
     /// True if the client has closed its end. Call only while holding up
@@ -689,14 +735,8 @@ enum SignPurpose: Equatable {
         }
 
         // SSH auth request path
-        var reader = SSHReader(data: data)
-        if (try? reader.readData()) != nil,                          // session_id
-           let msgType = try? reader.readByte(), msgType == 50,      // USERAUTH_REQUEST
-           let user = try? reader.readString(),
-           let service = try? reader.readString(),
-           let method = try? reader.readString(),
-           method == "publickey" || method == "publickey-hostbound-v00@openssh.com" {
-            self = .login(user: AgentServer.promptSafe(user), service: AgentServer.promptSafe(service))
+        if let login = UserAuthRequest(dataToSign: data) {
+            self = .login(user: AgentServer.promptSafe(login.user), service: AgentServer.promptSafe(login.service))
             return
         }
 
@@ -717,7 +757,20 @@ enum SignPurpose: Equatable {
 
     /// The same, worded for the approval window, which already says who
     /// is asking and with which key.
-    var action: String {
+    var action: String { action(to: nil) }
+
+    /// With the server a login is for, when that is known. One that
+    /// known_hosts has no name for is called out.
+    func action(to host: SignDestination.Host?) -> String {
+        guard case .login(let user, let service) = self, let host else { return plainAction }
+        let extra = service == "ssh-connection" ? "" : " (\(service))"
+        if host.names.isEmpty {
+            return "SSH login as \(user)\(extra) to a host " + (host.known ? "with a hashed name" : "not in known_hosts")
+        }
+        return "SSH login to \(host.displayName) as \(user)\(extra)"
+    }
+
+    private var plainAction: String {
         switch self {
         case .signature(namespace: "git"): return "Sign a Git commit or tag"
         case .signature(namespace: "file"): return "Sign a file"

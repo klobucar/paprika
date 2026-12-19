@@ -114,6 +114,18 @@ public enum SSHKeyFormat {
         return AgentServer.promptSafe(keyType)
     }
 
+    /// The same for a server's host key, which may be of a type Paprika
+    /// has no keys of.
+    public static func hostKeyTypeName(blob: Data) -> String {
+        var reader = SSHReader(data: blob)
+        switch try? reader.readString() {
+        case "ssh-ed25519": return "Ed25519"
+        case "ssh-rsa": return "RSA"
+        case "ecdsa-sha2-nistp521": return "ECDSA P-521"
+        default: return keyTypeName(blob: blob)
+        }
+    }
+
     /// OpenSSH-style "SHA256:..." fingerprint of a public key blob.
     public static func fingerprint(blob: Data) -> String {
         let digest = Data(SHA256.hash(data: blob)).base64EncodedString()

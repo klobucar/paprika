@@ -83,7 +83,9 @@ final class SignApprovalTests: XCTestCase {
             keyType: "ECDSA P-256",
             keyInEnclave: true,
             fingerprint: SSHKeyFormat.fingerprint(blob: blob),
-            requester: requester)])
+            requester: requester,
+            // A login, over a connection the client didn't name.
+            destination: SignDestination(host: nil))])
         XCTAssertEqual(keyManager.reasons, [reason])
         // The signature uses the very context the user approved in.
         XCTAssertEqual(keyManager.contexts.count, 1)

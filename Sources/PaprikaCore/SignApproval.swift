@@ -1,6 +1,67 @@
 import Foundation
 import LocalAuthentication
 
+/// Where a signature is headed: the server a login is for, and the
+/// servers the agent was forwarded through on the way.
+///
+/// Each host is one whose key signed the connection (see
+/// `SessionBinding`), so the client can't put another host's name here.
+/// It can leave the host out, by not saying which connection it is
+/// logging in over. `host` is nil then.
+public struct SignDestination: Equatable, Sendable {
+    public struct Host: Equatable, Sendable {
+        /// What known_hosts calls the server, already prompt-safe. Empty
+        /// if its key isn't there, or is there under hashed names only.
+        public let names: [String]
+        /// Whether known_hosts has the key at all.
+        public let known: Bool
+        /// The host key's "SHA256:…" fingerprint.
+        public let fingerprint: String
+        /// "Ed25519".
+        public let keyType: String
+
+        public init(names: [String], known: Bool, fingerprint: String, keyType: String) {
+            self.names = names
+            self.known = known
+            self.fingerprint = fingerprint
+            self.keyType = keyType
+        }
+
+        /// The first name, or else the fingerprint.
+        public var displayName: String { names.first ?? fingerprint }
+    }
+
+    /// True for a login, which has a server to name. False for any other
+    /// signature asked for over a forwarded agent.
+    public let isLogin: Bool
+    /// The server being logged in to. Nil for a signature that isn't a
+    /// login, and for a login the client didn't tie to a connection.
+    public let host: Host?
+    /// Servers the agent was forwarded through, nearest first. Not empty
+    /// means the request came from another machine.
+    public let forwardedThrough: [Host]
+
+    public init(isLogin: Bool = true, host: Host?, forwardedThrough: [Host] = []) {
+        self.isLogin = isLogin
+        self.host = host
+        self.forwardedThrough = forwardedThrough
+    }
+
+    /// " to github.com via devbox", to follow what the signature is for
+    /// in the one-line reason.
+    var reasonSuffix: String {
+        var suffix = ""
+        if let host {
+            suffix += host.names.isEmpty ? " to host \(host.fingerprint)" : " to \(host.displayName)"
+        }
+        if !forwardedThrough.isEmpty {
+            suffix += (host == nil ? ", forwarded via " : " via ")
+                + forwardedThrough.map(\.displayName).joined(separator: " → ")
+        }
+        return suffix
+    }
+}
+
 /// One sign request, as shown to the user before they approve it.
 ///
 /// Every string that came from the client or the requesting process has
@@ -20,9 +81,14 @@ public struct SignApprovalRequest: Equatable, Sendable {
     public var fingerprint: String
     /// What asked, or nil if the connecting process couldn't be read.
     public var requester: Requester?
+    /// Where the signature is headed. Nil when there is nothing to say:
+    /// not a login, and not from a forwarded agent.
+    public var destination: SignDestination?
 
     public init(action: String, reason: String, keyName: String, keyType: String,
-                keyInEnclave: Bool, fingerprint: String, requester: Requester?) {
+                keyInEnclave: Bool, fingerprint: String, requester: Requester?,
+                destination: SignDestination? = nil) {
+        self.destination = destination
         self.action = action
         self.reason = reason
         self.keyName = keyName
