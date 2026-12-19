@@ -141,6 +141,9 @@ struct ApprovalView: View {
             } else {
                 row(chainLabel, chainText)
             }
+            if let destination = request.destination {
+                destinationRows(destination)
+            }
             Divider().gridCellUnsizedAxes(.horizontal)
             row("Key", request.keyName)
             row("Type", request.keyType + (request.keyInEnclave ? " · Secure Enclave" : " · software key"))
@@ -150,6 +153,34 @@ struct ApprovalView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    /// The server a login is for, and any servers the request was
+    /// forwarded through. A server is named as known_hosts has it; one
+    /// that isn't there is shown by its key's fingerprint.
+    @ViewBuilder private func destinationRows(_ destination: SignDestination) -> some View {
+        if let host = destination.host {
+            if host.names.isEmpty {
+                row("Host key", host.fingerprint, monospaced: true, help: Self.describe(host))
+            } else {
+                row("Host", host.displayName, help: Self.describe(host))
+            }
+        } else if destination.isLogin {
+            row("Host", "Unknown",
+                help: "The client didn't say which server this login is for, or Paprika couldn't check that server's key.")
+        }
+        if !destination.forwardedThrough.isEmpty {
+            row("Forwarded via", destination.forwardedThrough.map(\.displayName).joined(separator: " → "),
+                help: destination.forwardedThrough.map(Self.describe).joined(separator: "\n"))
+        }
+    }
+
+    /// Every name known_hosts has for a server, and its key.
+    private static func describe(_ host: SignDestination.Host) -> String {
+        let names = host.names.isEmpty
+            ? (host.known ? "In known_hosts under a hashed name" : "Not in known_hosts")
+            : host.names.joined(separator: ", ")
+        return "\(names)\n\(host.keyType) host key \(host.fingerprint)"
     }
 
     /// What ran, outermost first, down to the program that connected.
@@ -221,7 +252,8 @@ struct ApprovalView: View {
             .help(text)
     }
 
-    private func row(_ label: String, _ value: String, monospaced: Bool = false) -> some View {
+    private func row(_ label: String, _ value: String, monospaced: Bool = false,
+                     help: String? = nil) -> some View {
         GridRow {
             Text(verbatim: label)
                 .foregroundStyle(.secondary)
@@ -230,7 +262,7 @@ struct ApprovalView: View {
                 .font(monospaced ? .system(.callout, design: .monospaced) : .callout)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(value)
+                .help(help ?? value)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .font(.callout)
