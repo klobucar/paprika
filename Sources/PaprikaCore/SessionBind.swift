@@ -112,6 +112,10 @@ struct SessionBindings {
         /// A hostbound login names a host key other than the one its
         /// session was bound to.
         case loginNamesAnotherHost
+        /// A login over a connection that was bound for forwarding the
+        /// agent. That connection is already logged in; only something
+        /// on the far side of it would ask.
+        case loginOverForwardedConnection
 
         var description: String {
             switch self {
@@ -119,6 +123,7 @@ struct SessionBindings {
             case .sessionBoundToAnotherKey: return "this session is already bound to a different host key"
             case .tooMany: return "more than \(SessionBindings.limit) bindings on one connection"
             case .loginNamesAnotherHost: return "the login names a different host key than its session is bound to"
+            case .loginOverForwardedConnection: return "the login is for a connection the agent is forwarded over"
             }
         }
     }
@@ -141,12 +146,18 @@ struct SessionBindings {
     /// if a binding covers its session, and the servers the agent was
     /// forwarded through to get here, nearest first.
     func route(for login: UserAuthRequest?) throws -> (host: Data?, forwardedThrough: [Data]) {
-        let bound = login.flatMap { login in all.last { $0.sessionID == login.sessionID } }
-        if let bound, let named = login?.hostKey, named != bound.hostKey {
+        // Every hop, always: a request that came over a forwarded agent
+        // is never shown as a local one.
+        let hops = all.filter(\.forwarding).map(\.hostKey)
+        // A session has one binding (see add).
+        guard let login, let bound = all.first(where: { $0.sessionID == login.sessionID }) else {
+            return (nil, hops)
+        }
+        guard !bound.forwarding else { throw Refusal.loginOverForwardedConnection }
+        if let named = login.hostKey, named != bound.hostKey {
             throw Refusal.loginNamesAnotherHost
         }
-        let hops = all.filter { $0.forwarding && $0 != bound }.map(\.hostKey)
-        return (bound?.hostKey, hops)
+        return (bound.hostKey, hops)
     }
 }
 

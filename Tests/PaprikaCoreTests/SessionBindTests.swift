@@ -258,6 +258,13 @@ final class SessionBindingsTests: XCTestCase {
         XCTAssertEqual(try bindings.route(for: nil).forwardedThrough.count, 2)
     }
 
+    func testLoginOverAForwardedConnectionIsRefused() throws {
+        var bindings = SessionBindings()
+        try bindings.add(binding("hop", "one", forwarding: true))
+        let login = UserAuthRequest(dataToSign: loginPayload(user: "git", sessionID: Data("one".utf8)))
+        XCTAssertThrowsError(try bindings.route(for: login))
+    }
+
     func testHostboundLoginMustNameItsBoundHost() throws {
         var bindings = SessionBindings()
         try bindings.add(binding("server", "one"))
@@ -489,6 +496,27 @@ final class SignDestinationTests: XCTestCase {
         XCTAssertEqual(request.destination?.host?.names, ["github.com"])
         XCTAssertEqual(request.destination?.forwardedThrough.map(\.names), [["devbox"]])
         XCTAssertTrue(request.reason.contains(" to github.com via devbox, from "), request.reason)
+    }
+
+    func testRemoteMachineCannotPassALoginOffAsLocal() throws {
+        let keyManager = RecordingKeyManager()
+        let approver = ScriptedApprover()
+        let devbox = TestHost.ed25519()
+        let socketPath = try startServer(keyManager, approver: approver, knownHosts: line("devbox", devbox))
+
+        // The hop's own session, reused as a login's.
+        let session = Data("to devbox".utf8)
+        let hop = try devbox.bind(session, forwarding: true)
+        let sign = try signRequest(for: keyManager, data: loginPayload(user: "root", sessionID: session))
+        offMain {
+            let client = try RawAgentClient(path: socketPath)
+            client.send(agentFrame(hop))
+            XCTAssertEqual(client.readFrame(), Data([6]))
+            client.send(agentFrame(sign))
+            XCTAssertEqual(client.readFrame(), Data([5]))
+        }
+        XCTAssertEqual(approver.requests.count, 0)
+        XCTAssertEqual(keyManager.reasons, [])
     }
 
     func testCommitSignedOverAForwardedAgentSaysSo() throws {
