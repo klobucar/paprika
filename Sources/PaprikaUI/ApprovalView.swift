@@ -16,6 +16,10 @@ struct ApprovalView: View {
     let glyph: NSView
     let deny: () -> Void
 
+    /// Whether the programs are listed one to a line.
+    @State private var unfolded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     static let width: CGFloat = 420
     /// Paprika's logo, compiled into the binary.
     private static let logo = NSImage(data: Data(PackageResources.PaprikaLogo_png))
@@ -31,6 +35,10 @@ struct ApprovalView: View {
         .padding(.top, 28)
         .padding(.bottom, 20)
         .frame(width: Self.width)
+        // The window is as tall as this view's least height. Without
+        // this, unfolding the programs would take the room from the
+        // headline's second and third lines.
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: Who and what
@@ -122,7 +130,17 @@ struct ApprovalView: View {
 
     private var details: some View {
         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 9) {
-            row("Requested by", request.requester?.description ?? "Unknown process")
+            if programs.count > 1 {
+                GridRow {
+                    Text(verbatim: chainLabel)
+                        .foregroundStyle(.secondary)
+                        .gridColumnAlignment(.trailing)
+                    chainToggle
+                }
+                .font(.callout)
+            } else {
+                row(chainLabel, chainText)
+            }
             Divider().gridCellUnsizedAxes(.horizontal)
             row("Key", request.keyName)
             row("Type", request.keyType + (request.keyInEnclave ? " · Secure Enclave" : " · software key"))
@@ -132,6 +150,75 @@ struct ApprovalView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    /// What ran, outermost first, down to the program that connected.
+    private var programs: [String] { request.requester?.programs ?? [] }
+
+    /// The headline and the icon already name the app, so the row lists
+    /// only what ran inside it. With no app, those programs are the
+    /// requester.
+    private var chainLabel: String {
+        request.requester?.appName != nil && !programs.isEmpty ? "Via" : "Requested by"
+    }
+
+    private var chainText: String {
+        guard !programs.isEmpty else { return request.requester?.appName ?? "Unknown process" }
+        return programs.joined(separator: " → ")
+    }
+
+    /// The chain on one line. A click unfolds it into a line for each
+    /// program, so one too long to fit can still be read in full.
+    ///
+    /// The window resizes in one step. Nothing here animates a position:
+    /// the layout runs once at the old window size and again at the new
+    /// one, and an animation would play the first of those out on screen.
+    private var chainToggle: some View {
+        Button {
+            unfolded.toggle()
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Group {
+                    if unfolded { staircase } else { chainLine(chainText) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                        $0.rotationEffect(.degrees(unfolded ? 180 : 0))
+                    }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: chainLabel + " " + programs.joined(separator: ", then ")))
+        .accessibilityValue(Text(verbatim: unfolded ? "Expanded" : "Collapsed"))
+    }
+
+    private var staircase: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(programs.enumerated()), id: \.offset) { depth, name in
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    if depth > 0 {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            // A deep chain keeps stepping down but stops moving right.
+                            .padding(.leading, CGFloat(min(depth - 1, 6)) * 14)
+                    }
+                    // Room for the longest name there can be.
+                    chainLine(name, lines: 2)
+                }
+            }
+        }
+    }
+
+    private func chainLine(_ text: String, lines: Int = 1) -> some View {
+        Text(verbatim: text)
+            .lineLimit(lines)
+            .truncationMode(.middle)
+            .help(text)
     }
 
     private func row(_ label: String, _ value: String, monospaced: Bool = false) -> some View {

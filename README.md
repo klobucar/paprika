@@ -18,6 +18,13 @@ Paprika also supports P-256 enclave keys and an optional [post-quantum key](docs
 
 Paprika works with OpenSSH clients, including Git and rsync when they use OpenSSH. Clients with their own SSH implementation need to support the SSH agent protocol. You'll need to be at your Mac to approve each signature. For a menu bar app with a similar workflow, see [Secretive](https://github.com/maxgoedjen/secretive).
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/approval-window-dark.png">
+    <img src="assets/approval-window-light.png" width="500" alt="Paprika's approval window. Terminal wants to sign with the key named github, for an SSH login as git, requested via git and ssh. Below are a Deny button and Authorize with Touch ID.">
+  </picture>
+</p>
+
 [Build and install](#build-and-install) · [Use Paprika](#use-paprika) · [Commands](#commands) · [Key types](#key-types) · [Threat model](#threat-model)
 
 ## Build and install
@@ -73,7 +80,7 @@ paprika show github | pbcopy
 
 Paste the public key into your Git host's SSH key settings or add it to a server's `~/.ssh/authorized_keys`. Then use `ssh` or `git push` as usual. To print the key's SHA-256 fingerprint, run `paprika show github --fingerprint`.
 
-When the client requests a signature, Paprika shows the request in a window: what asked (for example, `git → ssh in Terminal`), what the signature is for, and which key it would use. Touch the Touch ID sensor to approve, or choose Deny. If Touch ID can't run in the window, such as with the lid closed and no Touch ID keyboard, the system Touch ID dialog asks instead.
+When the client requests a signature, Paprika shows the request in a window: which app asked and through which programs (for example, Terminal via `git → ssh`), what the signature is for, and which key it would use. Click the list of programs to see each one on its own line. Touch the Touch ID sensor to approve, or choose Deny. If Touch ID can't run in the window, such as with the lid closed and no Touch ID keyboard, the system Touch ID dialog asks instead.
 
 ### Sign Git commits
 
