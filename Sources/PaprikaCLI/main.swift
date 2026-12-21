@@ -79,24 +79,74 @@ private func restartFromRealPathIfSymlinked() {
     unsetenv(marker)
 }
 
-private func sessionMinutes(_ value: String) throws -> Int {
-    if value == "off" { return 0 }
-    guard value.hasSuffix("m"), let minutes = Int(value.dropLast()), (1...30).contains(minutes) else {
-        throw ValidationError("Choose 1m through 30m, or off")
-    }
-    return minutes
-}
-
 struct Session: ParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Set a key's maximum signing window")
-    @Argument var name: String
-    @Argument(help: "Maximum duration, e.g. 10m, or off") var limit: String
+    static let configuration = CommandConfiguration(
+        abstract: "Show or set a key's timed approvals",
+        discussion: """
+            A timed approval lets one Touch ID cover a batch of signatures, until
+            its time or its signatures run out. Git signing and SSH logins are
+            set apart, and both start off. The approval window offers up to the
+            limits set here; Allow once stays the default.
+
+            While a session is open, any process running as you could use it.
+            A Git session covers every repository. An SSH session covers one
+            account on one verified host, and connections opened during it stay
+            open after it ends.
+
+            Allowing takes Touch ID. Turning off doesn't, and ends an open session.
+
+              paprika session github                       # show
+              paprika session github --git 5m --limit 5
+              paprika session github --ssh off
+            """
+    )
+
+    @Argument(help: "Name of the key")
+    var name: String
+
+    @Option(help: "Git signing: the longest session, 1m to 30m, or off")
+    var git: String?
+
+    @Option(help: "SSH logins: the longest session, 1m to 30m, or off")
+    var ssh: String?
+
+    @Option(help: "Most signatures in one session, \(SessionAllowance.signatureRange.lowerBound) to \(SessionAllowance.signatureRange.upperBound), counting the first (default 5)")
+    var limit: Int?
+
+    private func change(_ value: String?) throws -> SessionChange {
+        guard let value else { return .keep }
+        if value == "off" { return .off }
+        guard value.hasSuffix("m"), let minutes = Int(value.dropLast()),
+              SessionAllowance.minuteRange.contains(minutes) else {
+            throw ValidationError("Choose 1m through 30m, or off")
+        }
+        return .allow(SessionAllowance(minutes: minutes, signatures: limit ?? 5))
+    }
+
+    func validate() throws {
+        let git = try change(git), ssh = try change(ssh)
+        if let limit {
+            guard SessionAllowance.signatureRange.contains(limit) else {
+                throw ValidationError("--limit must be \(SessionAllowance.signatureRange.lowerBound) through \(SessionAllowance.signatureRange.upperBound)")
+            }
+            let allowing = [git, ssh].contains { if case .allow = $0 { true } else { false } }
+            guard allowing else { throw ValidationError("--limit goes with --git or --ssh and a duration") }
+        }
+    }
 
     func run() throws {
-        let minutes = try sessionMinutes(limit)
         try CodeSignatureCheck.requireTeamIdentifier()
-        try KeyManager().setSessionLimit(name: name, minutes: minutes)
-        print("Signing sessions for \(name): \(limit)")
+        let keyManager = KeyManager()
+        if git != nil || ssh != nil {
+            try keyManager.changeSessions(name: name, git: try change(git), ssh: try change(ssh))
+        }
+        let limits = try keyManager.sessionLimits(name: name)
+        func show(_ allowance: SessionAllowance?) -> String {
+            allowance.map { "up to \($0.signatures) signatures within \($0.minutes) min" } ?? "off"
+        }
+        print("Timed approvals for '\(name)':")
+        print("  Git signing  \(show(limits.git))")
+        print("  SSH logins   \(show(limits.ssh))")
     }
 }
 
@@ -120,9 +170,6 @@ struct Generate: ParsableCommand {
     @Option(name: .long, help: "Secure Enclave curve: p384 (default), or p256 for servers or Macs that can't use P-384")
     var curve: String?
 
-    @Option(help: "Opt into timed approvals with a maximum duration, e.g. 10m")
-    var session: String?
-
     @Flag(name: .customLong("pq"), help: "Create a post-quantum ssh-mldsa44-ed25519 key. This is a software key wrapped by the enclave, not an enclave key; read the warning it prints")
     var postQuantum: Bool = false
 
@@ -142,10 +189,6 @@ struct Generate: ParsableCommand {
 
     func validate() throws {
         _ = try selectedCurve()
-        if let session {
-            guard !postQuantum else { throw ValidationError("--pq cannot use sessions") }
-            _ = try sessionMinutes(session)
-        }
         if postQuantum && curve != nil {
             throw ValidationError("--pq and --curve can't be combined: a post-quantum key has no curve option")
         }
@@ -199,9 +242,6 @@ struct Generate: ParsableCommand {
             _ = try keyManager.generateKey(name: name, curve: curve)
         }
         print("Key '\(name)' generated successfully (\(curve.sshKeyType)).")
-        if let minutes = try session.map(sessionMinutes), minutes > 0 {
-            try keyManager.setSessionLimit(name: name, minutes: minutes)
-        }
         if curve == .p256 {
             warn("""
 

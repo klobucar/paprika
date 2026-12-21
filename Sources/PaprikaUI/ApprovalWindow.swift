@@ -20,7 +20,7 @@ public final class ApprovalWindow: SignApprover {
     public init() {}
 
     public func approve(_ request: SignApprovalRequest, context: LAContext,
-                        isAbandoned: @escaping @Sendable () -> Bool) throws -> Int {
+                        isAbandoned: @escaping @Sendable () -> Bool) throws -> SessionAllowance? {
         precondition(!Thread.isMainThread, "approve blocks; the window needs the main thread")
 
         // Only take over from the system dialog when Touch ID can run in
@@ -51,9 +51,9 @@ public final class ApprovalWindow: SignApprover {
     private final class Answer: @unchecked Sendable {
         private let ready = DispatchSemaphore(value: 0)
         private let lock = NSLock()
-        private var result: Result<Int, SignApprovalError>?
+        private var result: Result<SessionAllowance?, SignApprovalError>?
 
-        func set(_ result: Result<Int, SignApprovalError>) {
+        func set(_ result: Result<SessionAllowance?, SignApprovalError>) {
             let first = lock.withLock { () -> Bool in
                 guard self.result == nil else { return false }
                 self.result = result
@@ -62,7 +62,7 @@ public final class ApprovalWindow: SignApprover {
             if first { ready.signal() }
         }
 
-        func wait() -> Result<Int, SignApprovalError> {
+        func wait() -> Result<SessionAllowance?, SignApprovalError> {
             ready.wait()
             return lock.withLock { result! }
         }
@@ -78,14 +78,14 @@ private final class ApprovalSession {
     private let request: SignApprovalRequest
     private let context: LAContext
     private let isAbandoned: @Sendable () -> Bool
-    private var minutes = 0
-    private let completion: (Result<Int, SignApprovalError>) -> Void
+    private var choice: SessionAllowance?
+    private let completion: (Result<SessionAllowance?, SignApprovalError>) -> Void
     private var panel: ApprovalPanel?
     private var watch: Timer?
     private var finished = false
 
     init(request: SignApprovalRequest, context: LAContext, isAbandoned: @escaping @Sendable () -> Bool,
-         completion: @escaping (Result<Int, SignApprovalError>) -> Void) {
+         completion: @escaping (Result<SessionAllowance?, SignApprovalError>) -> Void) {
         self.request = request
         self.context = context
         self.isAbandoned = isAbandoned
@@ -104,7 +104,7 @@ private final class ApprovalSession {
             request: request,
             requesterIcon: Self.image(for: request.requester?.appIcon),
             glyph: glyph,
-            selectDuration: { [weak self] in self?.minutes = $0 },
+            selectSession: { [weak self] in self?.choice = $0 },
             deny: { [weak self] in self?.finish(.denied("denied in the approval window")) })
 
         let panel = ApprovalPanel(content: view)
@@ -155,7 +155,7 @@ private final class ApprovalSession {
         panel = nil
         if Self.current === self { Self.current = nil }
         if let error { logger.info("request \(String(describing: error), privacy: .public)") }
-        completion(error.map { .failure($0) } ?? .success(minutes))
+        completion(error.map { .failure($0) } ?? .success(choice))
     }
 }
 

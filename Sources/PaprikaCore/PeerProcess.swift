@@ -62,6 +62,8 @@ enum PeerProcess {
     }
 
     /// `pid` and its ancestors, nearest first, stopping before launchd.
+    /// For showing only: a PID read here may already belong to another
+    /// process. `origin(of:started:)` is the checked walk.
     static func ancestry(of pid: pid_t, limit: Int = 16) -> [Process] {
         var chain: [Process] = []
         var pid = pid
@@ -81,6 +83,82 @@ enum PeerProcess {
             pid = pid_t(info.pbsi_ppid)
         }
         return chain
+    }
+
+    /// One process instance: its PID and when it started, in
+    /// microseconds. A PID is reused; the pair isn't, within a boot.
+    struct Instance: Equatable {
+        let pid: pid_t
+        let parent: pid_t
+        let started: UInt64
+    }
+
+    /// From sysctl, which, unlike proc_pidinfo's full forms, answers for
+    /// other users' processes too.
+    static func instance(_ pid: pid_t) -> Instance? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size == MemoryLayout<kinfo_proc>.stride,
+              info.kp_proc.p_pid == pid else { return nil }
+        let start = info.kp_proc.p_un.__p_starttime
+        return Instance(pid: pid, parent: info.kp_eproc.e_ppid,
+                        started: UInt64(start.tv_sec) * 1_000_000 + UInt64(start.tv_usec))
+    }
+
+    /// The process launchd started that a requester runs under: an app,
+    /// a launch agent, a tmux server, a container runtime.
+    struct Origin: Equatable {
+        struct ID: Hashable {
+            let pid: pid_t
+            let started: UInt64
+        }
+        let id: ID
+        let process: Process
+    }
+
+    /// The origin of the process `pid` that started at `started`, or nil
+    /// if any link can't be confirmed.
+    ///
+    /// A PID can be reused, but a parent always started before its child,
+    /// so a PID that now belongs to a newer process is caught here: at
+    /// each step the parent must have started no later than the child,
+    /// and each process is read again after its path to make sure it
+    /// didn't change meanwhile. The result names one running instance:
+    /// a second copy of the same app is a different origin.
+    ///
+    /// None of this proves who sent a request. Anything running as the
+    /// user can get an app to start it, so this only ever narrows what a
+    /// timed approval covers.
+    static func origin(of pid: pid_t, started: UInt64,
+                       read: (pid_t) -> Instance? = instance,
+                       path: (pid_t) -> String = executablePath) -> Origin? {
+        guard var current = read(pid), current.started == started else { return nil }
+        for _ in 0..<64 {
+            let executable = path(current.pid)
+            guard let again = read(current.pid), again.started == current.started else { return nil }
+            if again.parent == 1 {
+                guard !executable.isEmpty else { return nil }
+                let name = executable.split(separator: "/").last.map(String.init) ?? executable
+                return Origin(id: .init(pid: again.pid, started: again.started),
+                              process: Process(name: name, path: executable))
+            }
+            guard again.parent > 1, let parent = read(again.parent), parent.started <= again.started else {
+                return nil
+            }
+            current = parent
+        }
+        return nil
+    }
+
+    /// The name to call an origin by: its app, if the app's signature
+    /// checks out, or else its executable's name.
+    static func originName(_ origin: Process,
+                           verify: (String) -> AppIdentity? = AppVerifier.shared.identity(ofBundle:)) -> String {
+        if let bundle = appBundle(origin.path), let identity = verify(bundle.path) {
+            return identity.name
+        }
+        return AgentServer.promptSafe(origin.name, limit: 32)
     }
 
     /// Shells and session wrappers say nothing about what asked to sign.
@@ -154,7 +232,7 @@ enum PeerProcess {
         return nil
     }
 
-    private static func executablePath(_ pid: pid_t) -> String {
+    static func executablePath(_ pid: pid_t) -> String {
         // PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN) isn't visible to Swift.
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return "" }

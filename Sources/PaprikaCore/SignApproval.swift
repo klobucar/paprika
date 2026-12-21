@@ -84,9 +84,9 @@ public struct SignApprovalRequest: Equatable, Sendable {
     /// Where the signature is headed. Nil when there is nothing to say:
     /// not a login, and not from a forwarded agent.
     public var destination: SignDestination?
-    /// Nil for requests that can only be approved once.
-    public var sessionTarget: String?
-    public var sessionLimit: Int = 0
+    /// The timed approvals on offer, or nil if this request can only be
+    /// approved once.
+    public var session: SessionOffer?
 
     public init(action: String, reason: String, keyName: String, keyType: String,
                 keyInEnclave: Bool, fingerprint: String, requester: Requester?,
@@ -133,7 +133,22 @@ public protocol SignApprover: AnyObject {
     /// Called off the main thread, one request at a time, and blocks
     /// until there is an answer. `isAbandoned` turns true if the client
     /// goes away in the meantime.
-    /// Return the selected number of minutes, or zero for one signature.
+    /// Returns the timed approval chosen from `request.session`, or nil
+    /// for this one signature only.
     func approve(_ request: SignApprovalRequest, context: LAContext,
-                 isAbandoned: @escaping @Sendable () -> Bool) throws -> Int
+                 isAbandoned: @escaping @Sendable () -> Bool) throws -> SessionAllowance?
+}
+
+/// What the window can offer instead of a single approval.
+public struct SessionOffer: Equatable, Sendable {
+    /// What a session would cover. Whoever asks, anything running as the
+    /// user could use it, and the window says so.
+    public let kind: SessionKind
+    /// Smallest first; never empty.
+    public let choices: [SessionAllowance]
+
+    public init(kind: SessionKind, choices: [SessionAllowance]) {
+        self.kind = kind
+        self.choices = choices
+    }
 }

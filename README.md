@@ -102,19 +102,24 @@ Forward your agent only to hosts you trust. A privileged process on the remote h
 
 ### Timed approvals
 
-For a batch of Git signatures or SSH logins, enable timed approvals on a Secure Enclave key. Changing the limit requires Touch ID. The limit is stored in the data protection keychain and can be 1–30 minutes.
+A timed approval lets one Touch ID cover a short batch of signatures, such as a rebase that re-signs its commits. It ends when its time or its signatures run out, whichever comes first. Git signing and SSH logins are set separately on each key, and both start off. Allowing them takes Touch ID; turning them off doesn't. The settings are kept in the data protection keychain.
 
 ```sh
-paprika session github 15m             # existing key
-paprika generate work --session 10m   # new key
-paprika session github off             # disable reuse
+paprika session github                        # show the key's settings
+paprika session github --git 5m --limit 5     # Git: up to 5 signatures within 5 minutes
+paprika session github --git 30m --limit 50   # a longer ceiling
+paprika session github --ssh off              # SSH logins always ask
 ```
 
-**Allow once** remains selected when the window opens. Before touching the sensor, choose a duration to allow matching requests without another prompt. The first timed choice is five minutes, or the key's limit if shorter. The menu bar shows time remaining and the number of signatures made without another prompt. Click it for the scope and **End now**. Starting another timed approval replaces the first. Locking the screen, sleeping or exiting the agent ends the session.
+Durations are 1–30 minutes and limits 2–100 signatures, counting the one you approve. The values are ceilings. The approval window offers up to 5 signatures within 5 minutes, then 15 within 15, then the key's own limit, each cut down to fit the limit. **Allow once** stays selected until you pick otherwise.
 
-**Any process running as you can use the approval.** It covers the same key and either the same verified SSH host key (all usernames) or the same SSHSIG namespace (for example, all `git` signatures). SSH logins need a verified connection binding and a host key listed in `known_hosts`. Requests marked as forwarded, software keys and system-dialog approvals stay single-use.
+**While a session is open, any process running as you could use it.** The window shows which program asked, but the session isn't limited to that program, and the window says so. A Git session covers every repository: SSHSIG gives Paprika only a namespace and a digest, so it can't tell which repository or commit a signature is for. Only the `git` namespace can be covered; other namespaces always ask. An SSH session covers logins as one account to one host, identified by a host key listed in `known_hosts` and a verified connection binding. Paprika signs before the server runs anything, so it can't tell a fetch from a push. A connection that's already open stays open after its session ends.
 
-The duration is a maximum. If the enclave rejects a reused context, that request fails and the session ends. Retry to approve again. Run `paprika status --audit` to see the opening Touch ID signature and subsequent session signatures grouped by ID.
+Paprika also narrows a session to the running app or service the first request came from: the process launchd started, such as iTerm, a tmux server or a launch agent. Requests from another app, or from a later launch of the same one, ask again. This is a hurdle, not a boundary. Another program running as you may be able to get that app to start it, so the window doesn't present it as one.
+
+The menu bar shows signatures used and time left, for example `3/5 · 4:21`, and briefly changes on each signature made without a prompt. Its menu lists recent signatures and which program asked for each, with **End session now**. Starting a session replaces the one before it. A session also ends when you lock the screen, the Mac sleeps, the agent exits, the key's setting changes or the key is deleted. Requests marked as forwarded, software keys and system-dialog approvals are always single-use.
+
+If the enclave rejects a reused approval, that request fails and the session ends. Retry to approve again. Run `paprika status --audit` to see how each signature was approved. The entry that opened a session says what it covers, and each signature made under it carries the same `[session ID]` marker and its count, such as `session signature 3 of 5`.
 
 ### Remove a key or uninstall
 
@@ -138,7 +143,7 @@ log show --predicate 'subsystem == "com.paprika.agent"' --last 1h
 | Command | What it does |
 |---|---|
 | `paprika generate NAME` | Create a key. See [Key types](#key-types) for `--curve` and `--pq`. |
-| `paprika session NAME 10m\|off` | Set or disable [timed approvals](#timed-approvals). |
+| `paprika session NAME [--git 5m\|off] [--ssh 5m\|off] [--limit N]` | Show or set [timed approvals](#timed-approvals). |
 | `paprika show NAME` | Print the public key, or its fingerprint with `--fingerprint`. |
 | `paprika delete NAME` | Permanently delete a key. |
 | `paprika git-setup [NAME]` | Configure Git to sign commits with a key. |

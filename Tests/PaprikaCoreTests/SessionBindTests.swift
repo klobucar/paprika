@@ -359,26 +359,32 @@ final class SignDestinationTests: XCTestCase {
 
     func testSessionMatchesVerifiedHostKeyAcrossConnections() throws {
         let manager = RecordingKeyManager()
-        manager.policy = SessionPolicy(minutes: 15, revision: UUID())
+        manager.policy = SessionPolicy(ssh: .init(SessionAllowance(minutes: 15, signatures: 15)))
         let key = try XCTUnwrap(manager.publicKeyBlob(name: "test-key"))
         let approver = ScriptedApprover()
-        approver.minutes = 10
+        approver.choice = SessionAllowance(minutes: 10, signatures: 10)
         let first = TestHost.ed25519()
         let second = TestHost.ed25519()
         let path = try startServer(manager, approver: approver,
                                    knownHosts: line("server", first) + line("server", second))
         offMain {
-            for host in [first, first, second, TestHost.ed25519()] {
+            // The same host as another account is a different scope.
+            for (host, user) in [(first, "git"), (first, "git"), (second, "git"), (TestHost.ed25519(), "git"),
+                                 (first, "root")] {
                 let client = try RawAgentClient(path: path)
                 let id = Data(UUID().uuidString.utf8)
                 client.send(agentFrame(try host.bind(id)))
                 XCTAssertEqual(client.readFrame(), Data([6]))
-                let login = loginPayload(user: "git", sessionID: id, hostKey: host.blob, userKey: key)
+                let login = loginPayload(user: user, sessionID: id, hostKey: host.blob, userKey: key)
                 client.send(agentFrame(try signRequest(for: manager, data: login)))
                 XCTAssertEqual(client.readFrame()?.first, 14)
             }
         }
-        XCTAssertEqual(approver.requests.map(\.sessionLimit), [15, 15, 0])
+        XCTAssertEqual(approver.requests.map { $0.session != nil }, [true, true, false, true])
+        guard case .ssh(let user, let host, _)? = approver.requests.last?.session?.kind else {
+            return XCTFail("expected an SSH session offer")
+        }
+        XCTAssertEqual([user, host], ["root", "server"])
     }
 
     func testLoginNamesItsHost() throws {

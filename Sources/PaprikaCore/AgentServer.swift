@@ -58,7 +58,7 @@ public class AgentServer {
     /// Shows each sign request in its own window. Nil leaves the asking
     /// to the system Touch ID dialog.
     private let approver: SignApprover?
-    public let session = SigningSession()
+    public let session: SigningSession
 
     /// Names the server a login is for, from its host key.
     private let knownHosts: KnownHosts
@@ -85,6 +85,9 @@ public class AgentServer {
         let fd: Int32
         /// The process that connected, read once at accept.
         let peerPID: pid_t?
+        /// When that process started, also read at accept. A later look
+        /// at the PID checks against it, in case the PID was reused.
+        let peerStarted: UInt64?
         /// Reads and message framing.
         let io = DispatchQueue(label: "com.paprika.agent.client.io")
         /// Requests run here one at a time, so replies go out in request
@@ -105,6 +108,7 @@ public class AgentServer {
         init(fd: Int32, peerPID: pid_t?) {
             self.fd = fd
             self.peerPID = peerPID
+            peerStarted = peerPID.flatMap { PeerProcess.instance($0)?.started }
         }
     }
 
@@ -124,6 +128,7 @@ public class AgentServer {
         self.auditLog = auditLog
         self.approver = approver
         self.knownHosts = knownHosts
+        self.session = SigningSession(currentPolicy: keyManager.sessionPolicy)
     }
 
     public func start() throws {
@@ -568,26 +573,41 @@ public class AgentServer {
         }
         logger.info("signing: \(reason, privacy: .public) with key \(keyName, privacy: .public)")
 
-        guard let postQuantum = try? keyManager.isPostQuantum(name: keyName) else { return Self.failure }
+        let postQuantum: Bool
+        do {
+            postQuantum = try keyManager.isPostQuantum(name: keyName)
+        } catch {
+            logger.error("refusing to sign: can't tell what kind of key \(keyName, privacy: .public) is: \(error.localizedDescription, privacy: .public)")
+            return Self.failure
+        }
         if postQuantum {
             logger.warning("key \(keyName, privacy: .public) is a software post-quantum key: its private key is held in agent memory while signing")
         }
 
+        // A policy turned off or changed since the grant opened ends it
+        // here too, not only on the menu bar's next tick.
+        session.revalidate()
         let fingerprint = SSHKeyFormat.fingerprint(blob: keyBlob)
         let scope: SigningSession.Scope?
+        let origin: PeerProcess.Origin?
         if approver != nil, !postQuantum,
            let target = SigningTarget(data: dataToSign, key: keyBlob, destination: destination),
-           let policy = keyManager.sessionPolicy(fingerprint) {
-            scope = .init(fingerprint: fingerprint, target: target, policy: policy)
+           let limit = keyManager.sessionPolicy(fingerprint)?.limit(for: target),
+           let pid = client.peerPID, let started = client.peerStarted,
+           let found = PeerProcess.origin(of: pid, started: started) {
+            origin = found
+            scope = .init(fingerprint: fingerprint, target: target, limit: limit, origin: found.id)
         } else {
+            origin = nil
             scope = nil
         }
-        let active = scope.flatMap { session.match($0) }
+        let requesterName = requester?.description ?? ""
+        let active = scope.flatMap { session.claim($0, requester: requesterName) }
         let epoch = session.epoch
         let authentication = active?.context ?? LAContext()
         var retained = active != nil
         defer { if !retained { authentication.invalidate() } }
-        var minutes = 0
+        var chosen: SessionAllowance?
 
         if let approver, active == nil {
             var request = SignApprovalRequest(
@@ -599,10 +619,12 @@ public class AgentServer {
                 fingerprint: fingerprint,
                 requester: requester,
                 destination: destination)
-            request.sessionTarget = scope?.target.label
-            request.sessionLimit = scope?.policy.minutes ?? 0
+            if let scope {
+                request.session = .init(kind: scope.target.kind,
+                                        choices: SessionAllowance.choices(under: scope.limit.allowance))
+            }
             do {
-                minutes = try approver.approve(request, context: authentication) { [lock] in
+                chosen = try approver.approve(request, context: authentication) { [lock] in
                     lock.withLock { client.gone }
                 }
             } catch SignApprovalError.unavailable(let why) {
@@ -633,15 +655,24 @@ public class AgentServer {
         // Only audit on success — a denied Touch ID prompt throws above
         // and we don't want to record "something tried to sign X."
         var sessionID = active?.id
+        var context = reason
         if let active {
-            session.used(active.id)
-        } else if let scope, minutes > 0, !peerHasLeft(client),
-                  keyManager.sessionPolicy(fingerprint) == scope.policy {
-            sessionID = session.open(scope: scope, name: Self.promptSafe(keyName), minutes: minutes,
-                                     context: authentication, epoch: epoch)
+            session.settle(active.id)
+            context += "; session signature \(active.used) of \(active.allowance.signatures)"
+        } else if let scope, let origin, let chosen, !peerHasLeft(client),
+                  keyManager.sessionPolicy(fingerprint)?.limit(for: scope.target) == scope.limit {
+            sessionID = session.open(scope: scope, name: Self.promptSafe(keyName), allowance: chosen,
+                                     context: authentication, epoch: epoch, requester: requesterName)
             retained = sessionID != nil
+            // The opening entry says what the session covers, so the log
+            // shows what each later signature was allowed under.
+            if retained {
+                context += "; opened session: up to \(chosen.signatures) signatures within \(chosen.minutes) min"
+                    + " for \(scope.target.label), from \(PeerProcess.originName(origin.process))"
+                    + " (\(origin.process.path), pid \(origin.id.pid))"
+            }
         }
-        auditLog.record(keyName: keyName, data: dataToSign, context: reason,
+        auditLog.record(keyName: keyName, data: dataToSign, context: context,
                         approval: active == nil ? "touch" : "session", session: sessionID)
 
         var responseWriter = SSHWriter()

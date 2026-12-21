@@ -14,8 +14,10 @@ struct ApprovalView: View {
     let requesterIcon: NSImage?
     /// The Touch ID glyph, already paired with the request's context.
     let glyph: NSView
-    let selectDuration: (Int) -> Void
-    @State private var minutes = 0
+    /// Told the timed approval chosen, or nil for one signature.
+    let selectSession: (SessionAllowance?) -> Void
+    @State private var timed = false
+    @State private var choice = 0
     let deny: () -> Void
 
     /// Whether the programs are listed one to a line.
@@ -31,19 +33,8 @@ struct ApprovalView: View {
             parties
             summary
             details
-            if let target = request.sessionTarget {
-                VStack(spacing: 6) {
-                    Picker("Approval", selection: $minutes) {
-                        Text("Allow once").tag(0)
-                        ForEach([5, 10, 15, 20, 30].filter { $0 < request.sessionLimit } + [request.sessionLimit], id: \.self) {
-                            Text("Allow for \($0) min").tag($0)
-                        }
-                    }
-                    .onChange(of: minutes) { _, value in selectDuration(value) }
-                    Text(verbatim: "Timed approval lets any app use this key for \(target).")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
+            if let offer = request.session {
+                sessionChoice(offer)
             }
             actions
         }
@@ -286,6 +277,75 @@ struct ApprovalView: View {
     }
 
     // MARK: Actions
+
+    // MARK: Timed approval
+
+    /// "Allow once" stays selected until the user picks otherwise, and
+    /// the disclosure is always shown: who asked is context, and the
+    /// window never suggests the session is theirs alone.
+    private func sessionChoice(_ offer: SessionOffer) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Approval", selection: $timed) {
+                    Text("Allow once").tag(false)
+                    Text(offer.choices.count == 1 ? Self.describe(offer.choices[0]) : "Allow a session").tag(true)
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+                if offer.choices.count > 1 {
+                    Picker("Session", selection: $choice) {
+                        ForEach(offer.choices.indices, id: \.self) { index in
+                            Text(Self.describe(offer.choices[index])).tag(index)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(!timed)
+                    .padding(.leading, 20)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.quaternary))
+
+            Label {
+                disclosure(offer.kind)
+                    .font(.callout)
+                    .foregroundStyle(timed ? .primary : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(timed ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .onChange(of: timed) { _, _ in report(offer) }
+        .onChange(of: choice) { _, _ in report(offer) }
+    }
+
+    private func report(_ offer: SessionOffer) {
+        selectSession(timed && offer.choices.indices.contains(choice) ? offer.choices[choice] : nil)
+    }
+
+    static func describe(_ allowance: SessionAllowance) -> String {
+        "Allow up to \(allowance.signatures) signatures within \(allowance.minutes) minutes"
+    }
+
+    /// Host and user come from the request, so they're drawn verbatim.
+    private func disclosure(_ kind: SessionKind) -> Text {
+        switch kind {
+        case .git:
+            return Text(verbatim: "Any process running as you could sign Git data in ")
+                + Text(verbatim: "every repository").bold()
+                + Text(verbatim: " during this session, not only the one asking. Paprika can't tell which repository a signature is for.")
+        case .ssh(let user, let host, _):
+            return Text(verbatim: "Any process running as you could log in as ")
+                + Text(verbatim: user).bold()
+                + Text(verbatim: " to ")
+                + Text(verbatim: host).bold()
+                + Text(verbatim: " during this session. Connections opened during it stay open after it ends.")
+        }
+    }
 
     private var actions: some View {
         HStack(spacing: 12) {

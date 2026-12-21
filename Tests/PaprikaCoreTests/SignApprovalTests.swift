@@ -1,6 +1,7 @@
 import XCTest
 import Darwin
 import LocalAuthentication
+import os
 @testable import PaprikaCore
 
 /// Stands in for the approval window: records what it was shown and
@@ -18,14 +19,14 @@ final class ScriptedApprover: SignApprover {
     var requests: [SignApprovalRequest] { lock.withLock { seen.map(\.request) } }
     var contexts: [LAContext] { lock.withLock { seen.map(\.context) } }
 
-    var minutes = 0
+    var choice: SessionAllowance?
 
     func approve(_ request: SignApprovalRequest, context: LAContext,
-                 isAbandoned: @escaping @Sendable () -> Bool) throws -> Int {
+                 isAbandoned: @escaping @Sendable () -> Bool) throws -> SessionAllowance? {
         XCTAssertFalse(Thread.isMainThread, "the main thread belongs to the window")
         lock.withLock { seen.append((request, context)) }
         try answer(isAbandoned)
-        return minutes
+        return choice
     }
 }
 
@@ -208,6 +209,10 @@ final class SignPurposeTests: XCTestCase {
     }
 }
 
+func gitPolicy(_ minutes: Int, _ signatures: Int) -> SessionPolicy {
+    SessionPolicy(git: .init(SessionAllowance(minutes: minutes, signatures: signatures)))
+}
+
 extension SignApprovalTests {
     private func sshsig(_ namespace: String, byte: UInt8 = 1) -> Data {
         var writer = SSHWriter()
@@ -219,15 +224,8 @@ extension SignApprovalTests {
         return writer.data
     }
 
-    func testTimedApprovalAndAudit() throws {
-        let manager = RecordingKeyManager()
-        manager.policy = SessionPolicy(minutes: 30, revision: UUID())
-        let approver = ScriptedApprover()
-        approver.minutes = 15
-        let log = scratchAuditLog()
-        let path = try startServer(manager, approver: approver, auditLog: log)
-        let messages = [sshsig("git"), sshsig("git", byte: 2), sshsig("git") + [0],
-                        sshsig("git\n"), sshsig("file"), loginPayload(user: "git")]
+    /// Sends each message on one connection and expects a signature each time.
+    private func signAll(_ messages: [Data], manager: RecordingKeyManager, path: String) {
         offMain {
             let client = try RawAgentClient(path: path)
             for message in messages {
@@ -235,64 +233,149 @@ extension SignApprovalTests {
                 XCTAssertEqual(client.readFrame()?.first, 14)
             }
         }
-        XCTAssertEqual(approver.requests.map(\.sessionLimit), [30, 0, 0, 30, 0])
+    }
+
+    private func scope(_ policy: SessionPolicy, fingerprint: String = "key",
+                       origin: PeerProcess.Origin.ID = .init(pid: 42, started: 1)) -> SigningSession.Scope {
+        SigningSession.Scope(fingerprint: fingerprint, target: .git, limit: policy.git!, origin: origin)
+    }
+
+    func testTimedApprovalAndAudit() throws {
+        let manager = RecordingKeyManager()
+        manager.policy = gitPolicy(30, 50)
+        let approver = ScriptedApprover()
+        approver.choice = SessionAllowance(minutes: 15, signatures: 15)
+        let log = scratchAuditLog()
+        let path = try startServer(manager, approver: approver, auditLog: log)
+        // Only well-formed git-namespace signatures can join a session.
+        signAll([sshsig("git"), sshsig("git", byte: 2), sshsig("git") + [0],
+                 sshsig("git\n"), sshsig("file"), loginPayload(user: "git")], manager: manager, path: path)
+        let offers = approver.requests.map(\.session)
+        XCTAssertEqual(offers.count, 5)
+        XCTAssertEqual(offers.first??.kind, .git)
+        XCTAssertEqual(offers.first??.choices, [.init(minutes: 5, signatures: 5), .init(minutes: 15, signatures: 15),
+                                                .init(minutes: 30, signatures: 50)])
+        XCTAssertEqual(offers.dropFirst().map { $0 == nil }, [true, true, true, true])
         let entries = log.readAll()
         XCTAssertEqual(entries.map(\.approval), ["touch", "session", "touch", "touch", "touch", "touch"])
         guard entries.count == 6 else { return }
         XCTAssertNotNil(entries[0].session)
         XCTAssertEqual(entries[0].session, entries[1].session)
         XCTAssertNil(entries[2].session)
-        XCTAssertNotEqual(entries[0].session, entries[4].session)
+        XCTAssertTrue(entries[0].context.contains(
+            "opened session: up to 15 signatures within 15 min for Git signatures in every repository"),
+                      entries[0].context)
+        XCTAssertTrue(entries[1].context.hasSuffix("session signature 2 of 15"), entries[1].context)
         XCTAssertTrue(manager.contexts[0] === manager.contexts[1])
     }
 
-    func testSessionLimitsRevocationAndExpiry() throws {
-        let session = SigningSession()
-        let policy = SessionPolicy(minutes: 10, revision: UUID())
-        let scope = SigningSession.Scope(fingerprint: "key", target: .namespace("git"), policy: policy)
-        let epoch = session.epoch
-        func open(_ minutes: Int, epoch: UUID) -> UUID? {
-            session.open(scope: scope, name: "test", minutes: minutes, context: LAContext(), epoch: epoch)
+    func testSignatureBudgetEndsSession() throws {
+        let manager = RecordingKeyManager()
+        manager.policy = gitPolicy(5, 3)
+        let approver = ScriptedApprover()
+        approver.choice = SessionAllowance(minutes: 5, signatures: 3)
+        let log = scratchAuditLog()
+        let path = try startServer(manager, approver: approver, auditLog: log)
+        signAll((1...5).map { sshsig("git", byte: $0) }, manager: manager, path: path)
+        // Three signatures, the first among them, then Touch ID again.
+        XCTAssertEqual(log.readAll().map(\.approval), ["touch", "session", "session", "touch", "session"])
+        XCTAssertEqual(approver.requests.count, 2)
+        XCTAssertEqual(approver.requests.first?.session?.choices, [.init(minutes: 5, signatures: 3)])
+    }
+
+    func testChoicesStayUnderTheKeysLimit() {
+        func choices(_ minutes: Int, _ signatures: Int) -> [SessionAllowance] {
+            SessionAllowance.choices(under: .init(minutes: minutes, signatures: signatures))
         }
-        XCTAssertNil(open(11, epoch: epoch))
-        XCTAssertNil(open(0, epoch: epoch))
+        XCTAssertEqual(choices(5, 5), [.init(minutes: 5, signatures: 5)])
+        XCTAssertEqual(choices(10, 10), [.init(minutes: 5, signatures: 5), .init(minutes: 10, signatures: 10)])
+        XCTAssertEqual(choices(30, 3), [.init(minutes: 5, signatures: 3), .init(minutes: 15, signatures: 3),
+                                        .init(minutes: 30, signatures: 3)])
+        XCTAssertEqual(choices(2, 100), [.init(minutes: 2, signatures: 5), .init(minutes: 2, signatures: 15),
+                                         .init(minutes: 2, signatures: 100)])
+    }
+
+    func testSessionLimitsRevocationAndExpiry() throws {
+        let policy = gitPolicy(10, 5)
+        let session = SigningSession(currentPolicy: { _ in policy })
+        let scope = scope(policy)
+        func open(_ minutes: Int, _ signatures: Int, epoch: UUID) -> UUID? {
+            session.open(scope: scope, name: "test", allowance: .init(minutes: minutes, signatures: signatures),
+                         context: LAContext(), epoch: epoch, requester: "git")
+        }
+        XCTAssertNil(open(11, 5, epoch: session.epoch), "longer than the key allows")
+        XCTAssertNil(open(10, 6, epoch: session.epoch), "more signatures than the key allows")
+        XCTAssertNil(open(5, 1, epoch: session.epoch), "a session of one signature is no session")
+        let stale = session.epoch
         session.end()
-        XCTAssertNil(open(5, epoch: epoch))
-        XCTAssertNotNil(open(5, epoch: session.epoch))
-        XCTAssertNil(session.match(.init(fingerprint: "other", target: scope.target, policy: policy)))
-        let grant = try XCTUnwrap(session.match(scope))
+        XCTAssertNil(open(5, 5, epoch: stale), "locked or slept while the prompt was up")
+        XCTAssertNotNil(open(5, 5, epoch: session.epoch))
+
+        XCTAssertNil(session.claim(self.scope(policy, fingerprint: "other"), requester: "git"))
+        XCTAssertNil(session.claim(self.scope(policy, origin: .init(pid: 42, started: 2)), requester: "git"),
+                     "the same PID in a different process")
+        XCTAssertNil(session.claim(self.scope(policy, origin: .init(pid: 43, started: 1)), requester: "git"))
+        let grant = try XCTUnwrap(session.claim(scope, requester: "git"))
         XCTAssertTrue(grant.context.interactionNotAllowed)
-        session.used(grant.id)
-        XCTAssertEqual(session.status?.uses, 1)
-        XCTAssertNil(session.match(scope, now: grant.deadline))
+        XCTAssertEqual(session.status?.used, 2)
+        XCTAssertNil(session.claim(scope, requester: "git", now: grant.deadline))
         XCTAssertNil(session.status)
-        XCTAssertNotNil(open(10, epoch: session.epoch))
+
+        XCTAssertNotNil(open(10, 5, epoch: session.epoch))
         session.end()
-        XCTAssertNil(session.match(scope))
-        XCTAssertNotNil(open(5, epoch: session.epoch))
-        let changed = SessionPolicy(minutes: 10, revision: UUID())
-        XCTAssertNil(session.match(.init(fingerprint: "key", target: scope.target, policy: changed)))
-        XCTAssertNil(session.match(scope))
+        XCTAssertNil(session.claim(scope, requester: "git"))
+
+        XCTAssertNotNil(open(5, 5, epoch: session.epoch))
+        let changed = gitPolicy(10, 5)
+        XCTAssertNil(session.claim(self.scope(changed), requester: "git"))
+        XCTAssertNil(session.claim(scope, requester: "git"), "a changed policy ends the grant")
+    }
+
+    func testBudgetIsSpentOnClaimAndSettled() throws {
+        let policy = gitPolicy(10, 3)
+        let session = SigningSession(currentPolicy: { _ in policy })
+        let scope = scope(policy)
+        _ = session.open(scope: scope, name: "test", allowance: .init(minutes: 5, signatures: 3),
+                         context: LAContext(), epoch: session.epoch, requester: "git")
+        let second = try XCTUnwrap(session.claim(scope, requester: "Codex → git"))
+        session.settle(second.id)
+        XCTAssertNotNil(session.status)
+        let third = try XCTUnwrap(session.claim(scope, requester: "Terminal → git"))
+        session.settle(third.id)
+        XCTAssertNil(session.status, "the last signature ends the session")
+        XCTAssertNil(session.claim(scope, requester: "git"))
+    }
+
+    func testStatusSaysWhatTheGrantCovers() throws {
+        let policy = gitPolicy(10, 5)
+        let session = SigningSession(currentPolicy: { _ in policy })
+        _ = session.open(scope: scope(policy), name: "work", allowance: .init(minutes: 5, signatures: 5),
+                         context: LAContext(), epoch: session.epoch, requester: "Codex → git")
+        _ = session.claim(scope(policy), requester: "Terminal → git")
+        let status = try XCTUnwrap(session.status)
+        XCTAssertEqual(status.kind, .git)
+        XCTAssertEqual(status.keyName, "work")
+        XCTAssertEqual(status.used, 2)
+        XCTAssertEqual(status.signatures, 5)
+        XCTAssertEqual(status.recent.map(\.requester), ["Codex → git", "Terminal → git"])
+        XCTAssertLessThanOrEqual(status.seconds, 300)
     }
 }
 
 extension SignApprovalTests {
     func testValidSignatureStillPromptsWithoutBothOptIns() throws {
-        for (limit, choice) in [(0, 5), (10, 0), (5, 10)] {
+        let allowance = SessionAllowance(minutes: 5, signatures: 5)
+        let sshOnly = SessionPolicy(ssh: .init(allowance))
+        for (policy, choice) in [(nil, allowance), (gitPolicy(10, 10), nil), (sshOnly, allowance)]
+            as [(SessionPolicy?, SessionAllowance?)] {
             let manager = RecordingKeyManager()
-            if limit > 0 { manager.policy = SessionPolicy(minutes: limit, revision: UUID()) }
+            manager.policy = policy
             let approver = ScriptedApprover()
-            approver.minutes = choice
+            approver.choice = choice
             let path = try startServer(manager, approver: approver)
-            let request = try signRequest(for: manager, data: sshsig("git"))
-            offMain {
-                let client = try RawAgentClient(path: path)
-                for _ in 0..<2 {
-                    client.send(agentFrame(request))
-                    XCTAssertEqual(client.readFrame()?.first, 14)
-                }
-            }
-            XCTAssertEqual(approver.requests.map(\.sessionLimit), [limit, limit])
+            signAll([sshsig("git"), sshsig("git")], manager: manager, path: path)
+            XCTAssertEqual(approver.requests.count, 2)
+            XCTAssertEqual(approver.requests.map { $0.session != nil }, [policy?.git != nil, policy?.git != nil])
         }
     }
 
@@ -300,5 +383,67 @@ extension SignApprovalTests {
         let hop = SignDestination.Host(names: ["server"], known: true, fingerprint: "id", keyType: "Ed25519")
         let forwarded = SignDestination(isLogin: false, host: nil, forwardedThrough: [hop])
         XCTAssertNil(SigningTarget(data: sshsig("git"), key: Data(), destination: forwarded))
+        XCTAssertEqual(SigningTarget(data: sshsig("git"), key: Data(), destination: nil), .git)
+        XCTAssertNil(SigningTarget(data: sshsig("file"), key: Data(), destination: nil))
+    }
+
+    func testRevalidateEndsGrantWhenItsPolicyChanges() {
+        let allowance = SessionAllowance(minutes: 10, signatures: 10)
+        let policy = SessionPolicy(git: .init(allowance))
+        let current = OSAllocatedUnfairLock<SessionPolicy?>(initialState: policy)
+        let session = SigningSession(currentPolicy: { _ in current.withLock { $0 } })
+        func open() {
+            XCTAssertNotNil(session.open(scope: scope(policy), name: "test", allowance: .init(minutes: 5, signatures: 5),
+                                         context: LAContext(), epoch: session.epoch, requester: "git"))
+        }
+        open()
+        current.withLock { $0?.ssh = .init(allowance) }
+        session.revalidate()
+        XCTAssertNotNil(session.status, "changing SSH logins leaves a Git session alone")
+        current.withLock { $0 = nil }   // paprika session NAME --git off, or delete
+        session.revalidate()
+        XCTAssertNil(session.status)
+        current.withLock { $0 = policy }
+        open()
+        current.withLock { $0 = SessionPolicy(git: .init(allowance)) }   // off, then on again
+        session.revalidate()
+        XCTAssertNil(session.status)
+    }
+
+    func testOriginIsTheRunningInstanceLaunchdStarted() throws {
+        let me = try XCTUnwrap(PeerProcess.instance(getpid()))
+        let origin = try XCTUnwrap(PeerProcess.origin(of: getpid(), started: me.started))
+        XCTAssertEqual(origin.process, PeerProcess.ancestry(of: getpid(), limit: 64).last)
+        XCTAssertEqual(PeerProcess.instance(origin.id.pid)?.parent, 1)
+        XCTAssertNil(PeerProcess.origin(of: getpid(), started: me.started + 1), "not the process that connected")
+        XCTAssertNil(PeerProcess.origin(of: 0, started: 0))
+    }
+
+    func testOriginRejectsAReusedParentPID() {
+        // 30 claims 20 as its parent, but whatever has PID 20 now started
+        // after 30 did: the real parent is gone and its PID reused.
+        var table: [pid_t: PeerProcess.Instance] = [
+            30: .init(pid: 30, parent: 20, started: 300),
+            20: .init(pid: 20, parent: 10, started: 400),
+            10: .init(pid: 10, parent: 1, started: 100),
+        ]
+        let path: (pid_t) -> String = { "/bin/p\($0)" }
+        XCTAssertNil(PeerProcess.origin(of: 30, started: 300, read: { table[$0] }, path: path))
+        table[20] = .init(pid: 20, parent: 10, started: 200)
+        let origin = PeerProcess.origin(of: 30, started: 300, read: { table[$0] }, path: path)
+        XCTAssertEqual(origin?.id, .init(pid: 10, started: 100))
+        XCTAssertEqual(origin?.process.path, "/bin/p10")
+        // A process that changes between reads isn't trusted either.
+        var reads = 0
+        XCTAssertNil(PeerProcess.origin(of: 30, started: 300, read: { pid in
+            reads += 1
+            return pid == 30 && reads > 1 ? .init(pid: 30, parent: 20, started: 999) : table[pid]
+        }, path: path))
+    }
+
+    func testOriginNameUsesOnlyAVerifiedApp() {
+        let app = PeerProcess.Process(name: "iTerm2", path: "/Applications/iTerm.app/Contents/MacOS/iTerm2")
+        XCTAssertEqual(PeerProcess.originName(app) { _ in AppIdentity(name: "iTerm", hasIcon: true) }, "iTerm")
+        XCTAssertEqual(PeerProcess.originName(app) { _ in nil }, "iTerm2")
     }
 }

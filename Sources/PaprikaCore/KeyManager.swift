@@ -132,6 +132,14 @@ open class KeyManager {
     }
 
     open func deleteKey(name: String) throws {
+        // The session policy goes first: it is keyed by fingerprint, so
+        // once the key is gone nothing could find it again. Turning
+        // sessions off takes no Touch ID; only allowing them does. An open
+        // grant for the key ends on the agent's next check.
+        if let key = try getKey(name: name), let point = getPublicKeyData(key: key),
+           let blob = SSHKeyFormat.ecdsaPublicKeyBlob(point: point) {
+            try SessionPolicy.write(nil, for: SSHKeyFormat.fingerprint(blob: blob))
+        }
         let tag = (Self.tagPrefix + name).data(using: .utf8)!
         let query: [String: Any] = [
             kSecClass as String: kSecClassKey,
