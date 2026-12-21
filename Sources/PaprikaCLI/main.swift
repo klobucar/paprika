@@ -24,7 +24,7 @@ struct Paprika: ParsableCommand {
               export SSH_AUTH_SOCK="$HOME/.paprika/agent.sock"
             """,
         version: BuildVersion.current,
-        subcommands: [Generate.self, Delete.self, Serve.self, Install.self, Uninstall.self, Status.self, Show.self, GitSetup.self]
+        subcommands: [Generate.self, Session.self, Delete.self, Serve.self, Install.self, Uninstall.self, Status.self, Show.self, GitSetup.self]
     )
 }
 
@@ -79,6 +79,27 @@ private func restartFromRealPathIfSymlinked() {
     unsetenv(marker)
 }
 
+private func sessionMinutes(_ value: String) throws -> Int {
+    if value == "off" { return 0 }
+    guard value.hasSuffix("m"), let minutes = Int(value.dropLast()), (1...30).contains(minutes) else {
+        throw ValidationError("Choose 1m through 30m, or off")
+    }
+    return minutes
+}
+
+struct Session: ParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "Set a key's maximum signing window")
+    @Argument var name: String
+    @Argument(help: "Maximum duration, e.g. 10m, or off") var limit: String
+
+    func run() throws {
+        let minutes = try sessionMinutes(limit)
+        try CodeSignatureCheck.requireTeamIdentifier()
+        try KeyManager().setSessionLimit(name: name, minutes: minutes)
+        print("Signing sessions for \(name): \(limit)")
+    }
+}
+
 struct Generate: ParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Create a key",
@@ -99,6 +120,9 @@ struct Generate: ParsableCommand {
     @Option(name: .long, help: "Secure Enclave curve: p384 (default), or p256 for servers or Macs that can't use P-384")
     var curve: String?
 
+    @Option(help: "Opt into timed approvals with a maximum duration, e.g. 10m")
+    var session: String?
+
     @Flag(name: .customLong("pq"), help: "Create a post-quantum ssh-mldsa44-ed25519 key. This is a software key wrapped by the enclave, not an enclave key; read the warning it prints")
     var postQuantum: Bool = false
 
@@ -118,6 +142,10 @@ struct Generate: ParsableCommand {
 
     func validate() throws {
         _ = try selectedCurve()
+        if let session {
+            guard !postQuantum else { throw ValidationError("--pq cannot use sessions") }
+            _ = try sessionMinutes(session)
+        }
         if postQuantum && curve != nil {
             throw ValidationError("--pq and --curve can't be combined: a post-quantum key has no curve option")
         }
@@ -171,6 +199,9 @@ struct Generate: ParsableCommand {
             _ = try keyManager.generateKey(name: name, curve: curve)
         }
         print("Key '\(name)' generated successfully (\(curve.sshKeyType)).")
+        if let minutes = try session.map(sessionMinutes), minutes > 0 {
+            try keyManager.setSessionLimit(name: name, minutes: minutes)
+        }
         if curve == .p256 {
             warn("""
 
@@ -255,6 +286,7 @@ struct Serve: ParsableCommand {
         let server = AgentServer(socketPath: socketPath, keyManager: keyManager,
                                  approver: app == nil ? nil : ApprovalWindow())
 
+        let monitor = app.map { _ in SessionMonitor(server.session) }
         try server.start()
 
         // Graceful shutdown: unlink the socket on SIGTERM (launchd stop)
@@ -266,6 +298,7 @@ struct Serve: ParsableCommand {
         signal(SIGINT,  SIG_IGN)
 
         let shutdown: @Sendable () -> Void = {
+            server.session.end()
             unlink(socketPath)
             Darwin.exit(0)
         }
@@ -276,7 +309,7 @@ struct Serve: ParsableCommand {
         intSource.setEventHandler(handler: shutdown)
         intSource.resume()
 
-        withExtendedLifetime((termSource, intSource)) {
+        withExtendedLifetime((termSource, intSource, monitor)) {
             // Both serve the main queue, where the signal handlers run.
             if let app { app.run() }
             dispatchMain()
@@ -467,7 +500,8 @@ struct Status: ParsableCommand {
         } else {
             let recent = Array(entries.suffix(tail))
             for entry in recent {
-                print("  \(entry.ts)  \(entry.key)  \(entry.context)")
+                let marker = entry.session.map { "[\(entry.approval ?? "touch") \($0)] " } ?? ""
+                print("  \(entry.ts)  \(entry.key)  \(marker)\(entry.context)")
             }
             print("")
             print("  showing last \(recent.count) of \(entries.count) entries")

@@ -92,7 +92,8 @@ final class SlowMockKeyManager: MockKeyManager {
     private var calls = 0
     var signCalls: Int { lock.withLock { calls } }
 
-    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil) throws -> Data {
+    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil,
+                       expectedEnclaveKey: Data? = nil) throws -> Data {
         lock.withLock { calls += 1 }
         usleep(300_000)
         return try super.sign(data: data, keyName: keyName, reason: reason, context: context)

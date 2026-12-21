@@ -84,6 +84,9 @@ public struct SignApprovalRequest: Equatable, Sendable {
     /// Where the signature is headed. Nil when there is nothing to say:
     /// not a login, and not from a forwarded agent.
     public var destination: SignDestination?
+    /// Nil for requests that can only be approved once.
+    public var sessionTarget: String?
+    public var sessionLimit: Int = 0
 
     public init(action: String, reason: String, keyName: String, keyType: String,
                 keyInEnclave: Bool, fingerprint: String, requester: Requester?,
@@ -121,7 +124,7 @@ public enum SignApprovalError: Error, CustomStringConvertible {
 ///
 /// The approval is still Touch ID, and still the enclave's to check: the
 /// approver only gets the user's fingerprint into `context`, which the
-/// agent made for this one signature and invalidates right after it.
+/// agent retains only for an explicitly selected timed approval.
 public protocol SignApprover: AnyObject {
     /// Shows `request` and returns once the user has approved it with
     /// Touch ID, leaving `context` authenticated. Throws a
@@ -130,6 +133,7 @@ public protocol SignApprover: AnyObject {
     /// Called off the main thread, one request at a time, and blocks
     /// until there is an answer. `isAbandoned` turns true if the client
     /// goes away in the meantime.
+    /// Return the selected number of minutes, or zero for one signature.
     func approve(_ request: SignApprovalRequest, context: LAContext,
-                 isAbandoned: @escaping @Sendable () -> Bool) throws
+                 isAbandoned: @escaping @Sendable () -> Bool) throws -> Int
 }

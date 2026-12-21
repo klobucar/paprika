@@ -14,6 +14,8 @@ struct ApprovalView: View {
     let requesterIcon: NSImage?
     /// The Touch ID glyph, already paired with the request's context.
     let glyph: NSView
+    let selectDuration: (Int) -> Void
+    @State private var minutes = 0
     let deny: () -> Void
 
     /// Whether the programs are listed one to a line.
@@ -29,6 +31,20 @@ struct ApprovalView: View {
             parties
             summary
             details
+            if let target = request.sessionTarget {
+                VStack(spacing: 6) {
+                    Picker("Approval", selection: $minutes) {
+                        Text("Allow once").tag(0)
+                        ForEach([5, 10, 15, 20, 30].filter { $0 < request.sessionLimit } + [request.sessionLimit], id: \.self) {
+                            Text("Allow for \($0) min").tag($0)
+                        }
+                    }
+                    .onChange(of: minutes) { _, value in selectDuration(value) }
+                    Text(verbatim: "Timed approval lets any app use this key for \(target).")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
             actions
         }
         .padding(.horizontal, 24)

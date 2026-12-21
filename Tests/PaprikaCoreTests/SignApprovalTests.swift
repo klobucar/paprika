@@ -18,11 +18,14 @@ final class ScriptedApprover: SignApprover {
     var requests: [SignApprovalRequest] { lock.withLock { seen.map(\.request) } }
     var contexts: [LAContext] { lock.withLock { seen.map(\.context) } }
 
+    var minutes = 0
+
     func approve(_ request: SignApprovalRequest, context: LAContext,
-                 isAbandoned: @escaping @Sendable () -> Bool) throws {
+                 isAbandoned: @escaping @Sendable () -> Bool) throws -> Int {
         XCTAssertFalse(Thread.isMainThread, "the main thread belongs to the window")
         lock.withLock { seen.append((request, context)) }
         try answer(isAbandoned)
+        return minutes
     }
 }
 
@@ -33,7 +36,8 @@ final class RecordingKeyManager: MockKeyManager {
     var reasons: [String] { lock.withLock { signed.map(\.reason) } }
     var contexts: [LAContext?] { lock.withLock { signed.map(\.context) } }
 
-    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil) throws -> Data {
+    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil,
+                       expectedEnclaveKey: Data? = nil) throws -> Data {
         lock.withLock { signed.append((reason, context)) }
         return try super.sign(data: data, keyName: keyName, reason: reason, context: context)
     }
@@ -201,5 +205,100 @@ final class SignPurposeTests: XCTestCase {
         var other = SSHWriter()
         other.write("ssh-ed25519")
         XCTAssertEqual(SSHKeyFormat.keyTypeName(blob: other.data), "ssh-ed25519")
+    }
+}
+
+extension SignApprovalTests {
+    private func sshsig(_ namespace: String, byte: UInt8 = 1) -> Data {
+        var writer = SSHWriter()
+        writer.writeRaw(Data("SSHSIG".utf8))
+        writer.write(namespace)
+        writer.write("")
+        writer.write("sha256")
+        writer.write(Data(repeating: byte, count: 32))
+        return writer.data
+    }
+
+    func testTimedApprovalAndAudit() throws {
+        let manager = RecordingKeyManager()
+        manager.policy = SessionPolicy(minutes: 30, revision: UUID())
+        let approver = ScriptedApprover()
+        approver.minutes = 15
+        let log = scratchAuditLog()
+        let path = try startServer(manager, approver: approver, auditLog: log)
+        let messages = [sshsig("git"), sshsig("git", byte: 2), sshsig("git") + [0],
+                        sshsig("git\n"), sshsig("file"), loginPayload(user: "git")]
+        offMain {
+            let client = try RawAgentClient(path: path)
+            for message in messages {
+                client.send(agentFrame(try signRequest(for: manager, data: message)))
+                XCTAssertEqual(client.readFrame()?.first, 14)
+            }
+        }
+        XCTAssertEqual(approver.requests.map(\.sessionLimit), [30, 0, 0, 30, 0])
+        let entries = log.readAll()
+        XCTAssertEqual(entries.map(\.approval), ["touch", "session", "touch", "touch", "touch", "touch"])
+        guard entries.count == 6 else { return }
+        XCTAssertNotNil(entries[0].session)
+        XCTAssertEqual(entries[0].session, entries[1].session)
+        XCTAssertNil(entries[2].session)
+        XCTAssertNotEqual(entries[0].session, entries[4].session)
+        XCTAssertTrue(manager.contexts[0] === manager.contexts[1])
+    }
+
+    func testSessionLimitsRevocationAndExpiry() throws {
+        let session = SigningSession()
+        let policy = SessionPolicy(minutes: 10, revision: UUID())
+        let scope = SigningSession.Scope(fingerprint: "key", target: .namespace("git"), policy: policy)
+        let epoch = session.epoch
+        func open(_ minutes: Int, epoch: UUID) -> UUID? {
+            session.open(scope: scope, name: "test", minutes: minutes, context: LAContext(), epoch: epoch)
+        }
+        XCTAssertNil(open(11, epoch: epoch))
+        XCTAssertNil(open(0, epoch: epoch))
+        session.end()
+        XCTAssertNil(open(5, epoch: epoch))
+        XCTAssertNotNil(open(5, epoch: session.epoch))
+        XCTAssertNil(session.match(.init(fingerprint: "other", target: scope.target, policy: policy)))
+        let grant = try XCTUnwrap(session.match(scope))
+        XCTAssertTrue(grant.context.interactionNotAllowed)
+        session.used(grant.id)
+        XCTAssertEqual(session.status?.uses, 1)
+        XCTAssertNil(session.match(scope, now: grant.deadline))
+        XCTAssertNil(session.status)
+        XCTAssertNotNil(open(10, epoch: session.epoch))
+        session.end()
+        XCTAssertNil(session.match(scope))
+        XCTAssertNotNil(open(5, epoch: session.epoch))
+        let changed = SessionPolicy(minutes: 10, revision: UUID())
+        XCTAssertNil(session.match(.init(fingerprint: "key", target: scope.target, policy: changed)))
+        XCTAssertNil(session.match(scope))
+    }
+}
+
+extension SignApprovalTests {
+    func testValidSignatureStillPromptsWithoutBothOptIns() throws {
+        for (limit, choice) in [(0, 5), (10, 0), (5, 10)] {
+            let manager = RecordingKeyManager()
+            if limit > 0 { manager.policy = SessionPolicy(minutes: limit, revision: UUID()) }
+            let approver = ScriptedApprover()
+            approver.minutes = choice
+            let path = try startServer(manager, approver: approver)
+            let request = try signRequest(for: manager, data: sshsig("git"))
+            offMain {
+                let client = try RawAgentClient(path: path)
+                for _ in 0..<2 {
+                    client.send(agentFrame(request))
+                    XCTAssertEqual(client.readFrame()?.first, 14)
+                }
+            }
+            XCTAssertEqual(approver.requests.map(\.sessionLimit), [limit, limit])
+        }
+    }
+
+    func testForwardedSignatureCannotUseLocalSession() {
+        let hop = SignDestination.Host(names: ["server"], known: true, fingerprint: "id", keyType: "Ed25519")
+        let forwarded = SignDestination(isLogin: false, host: nil, forwardedThrough: [hop])
+        XCTAssertNil(SigningTarget(data: sshsig("git"), key: Data(), destination: forwarded))
     }
 }

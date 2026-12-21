@@ -119,7 +119,8 @@ struct TestHost {
 
 /// What ssh asks an agent to sign for a login over the connection
 /// `sessionID`, hostbound if `hostKey` is given.
-func loginPayload(user: String, sessionID: Data, hostKey: Data? = nil) -> Data {
+func loginPayload(user: String, sessionID: Data, hostKey: Data? = nil,
+                  userKey: Data = Data("the user's key".utf8)) -> Data {
     var blob = SSHWriter()
     blob.write(sessionID)
     blob.write(UInt8(50))
@@ -129,7 +130,7 @@ func loginPayload(user: String, sessionID: Data, hostKey: Data? = nil) -> Data {
     if let hostKey {
         blob.write(UInt8(1))
         blob.write("ecdsa-sha2-nistp256")
-        blob.write(Data("the user's key".utf8))
+        blob.write(userKey)
         blob.write(hostKey)
     }
     return blob.data
@@ -354,6 +355,30 @@ final class SignDestinationTests: XCTestCase {
 
     private func line(_ name: String, _ host: TestHost) -> String {
         "\(name) ssh-ed25519 \(host.blob.base64EncodedString())\n"
+    }
+
+    func testSessionMatchesVerifiedHostKeyAcrossConnections() throws {
+        let manager = RecordingKeyManager()
+        manager.policy = SessionPolicy(minutes: 15, revision: UUID())
+        let key = try XCTUnwrap(manager.publicKeyBlob(name: "test-key"))
+        let approver = ScriptedApprover()
+        approver.minutes = 10
+        let first = TestHost.ed25519()
+        let second = TestHost.ed25519()
+        let path = try startServer(manager, approver: approver,
+                                   knownHosts: line("server", first) + line("server", second))
+        offMain {
+            for host in [first, first, second, TestHost.ed25519()] {
+                let client = try RawAgentClient(path: path)
+                let id = Data(UUID().uuidString.utf8)
+                client.send(agentFrame(try host.bind(id)))
+                XCTAssertEqual(client.readFrame(), Data([6]))
+                let login = loginPayload(user: "git", sessionID: id, hostKey: host.blob, userKey: key)
+                client.send(agentFrame(try signRequest(for: manager, data: login)))
+                XCTAssertEqual(client.readFrame()?.first, 14)
+            }
+        }
+        XCTAssertEqual(approver.requests.map(\.sessionLimit), [15, 15, 0])
     }
 
     func testLoginNamesItsHost() throws {

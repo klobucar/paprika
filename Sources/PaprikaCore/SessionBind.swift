@@ -15,6 +15,8 @@ struct UserAuthRequest: Equatable {
     let service: String
     /// The server's host key, from a hostbound request.
     let hostKey: Data?
+    /// Present only for complete requests. Display still accepts partial fields.
+    let signingKey: Data?
 
     init?(dataToSign data: Data) {
         var reader = SSHReader(data: data)
@@ -27,14 +29,16 @@ struct UserAuthRequest: Equatable {
         self.sessionID = sessionID
         self.user = user
         self.service = service
-        if method != "publickey",
-           (try? reader.readByte()) != nil,      // has signature
-           (try? reader.readData()) != nil,      // key algorithm
-           (try? reader.readData()) != nil,      // the user's public key
-           let hostKey = try? reader.readData() {
-            self.hostKey = hostKey
+        let signed = try? reader.readByte()
+        let algorithm = try? reader.readData()
+        let key = try? reader.readData()
+        hostKey = method == "publickey" ? nil : try? reader.readData()
+        if signed == 1, let algorithm, let key, reader.readRest().isEmpty,
+           method == "publickey" || hostKey != nil {
+            var publicKey = SSHReader(data: key)
+            signingKey = (try? publicKey.readData()) == algorithm ? key : nil
         } else {
-            self.hostKey = nil
+            signingKey = nil
         }
     }
 }

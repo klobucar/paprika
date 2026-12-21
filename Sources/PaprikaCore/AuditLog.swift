@@ -47,6 +47,8 @@ public final class AuditLog {
         public let key: String
         public let data_sha256: String
         public let context: String
+        public let approval: String?
+        public let session: UUID?
         public let prev_sha256: String
     }
 
@@ -71,7 +73,8 @@ public final class AuditLog {
     /// Append a new entry. Runs synchronously on an internal serial
     /// queue so multiple concurrent callers produce a well-ordered log
     /// with no interleaved writes or missed back-link hashes.
-    public func record(keyName: String, data: Data, context: String) {
+    public func record(keyName: String, data: Data, context: String,
+                       approval: String? = nil, session: UUID? = nil) {
         queue.sync { [self] in
             // Ensure file exists with owner-only permissions
             if !FileManager.default.fileExists(atPath: path.path) {
@@ -86,6 +89,7 @@ public final class AuditLog {
                 key: keyName,
                 data_sha256: AuditLog.hex(SHA256.hash(data: data)),
                 context: context,
+                approval: approval, session: session,
                 prev_sha256: lastLineHash()
             )
 

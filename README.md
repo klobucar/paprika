@@ -12,11 +12,11 @@
 
 # Paprika
 
-Paprika is a command-line SSH agent for macOS. By default, it creates a P-384 private key in your Mac's Secure Enclave. The key stays there, and each signature requires Touch ID. You can use the same key to log in to a server, push to GitHub, or sign a Git commit.
+Paprika is a command-line SSH agent for macOS. By default, it creates a P-384 private key in your Mac's Secure Enclave. The key stays there, and each signature requires Touch ID by default. You can use the same key to log in to a server, push to GitHub, or sign a Git commit.
 
 Paprika also supports P-256 enclave keys and an optional [post-quantum key](docs/key-types.md#post-quantum-keys) that signs in software. It records signing requests in a hash-chained audit log.
 
-Paprika works with OpenSSH clients, including Git and rsync when they use OpenSSH. Clients with their own SSH implementation need to support the SSH agent protocol. You'll need to be at your Mac to approve each signature. For a menu bar app with a similar workflow, see [Secretive](https://github.com/maxgoedjen/secretive).
+Paprika works with OpenSSH clients, including Git and rsync when they use OpenSSH. Clients with their own SSH implementation need to support the SSH agent protocol. You can opt into [timed approvals](#timed-approvals) for batches of signatures. For a menu bar app with a similar workflow, see [Secretive](https://github.com/maxgoedjen/secretive).
 
 <p align="center">
   <picture>
@@ -100,6 +100,22 @@ Connect with `ssh -A minimac` from the Mac running Paprika. SSH and Git commands
 
 Forward your agent only to hosts you trust. A privileged process on the remote host can send signing requests through the forwarded socket while the session is open. Those requests still prompt for Touch ID. If the remote machine is just a hop on the way to another host, use `ssh -J` to connect through it without forwarding the agent.
 
+### Timed approvals
+
+For a batch of Git signatures or SSH logins, enable timed approvals on a Secure Enclave key. Changing the limit requires Touch ID. The limit is stored in the data protection keychain and can be 1–30 minutes.
+
+```sh
+paprika session github 15m             # existing key
+paprika generate work --session 10m   # new key
+paprika session github off             # disable reuse
+```
+
+**Allow once** remains selected when the window opens. Before touching the sensor, choose a duration to allow matching requests without another prompt. The first timed choice is five minutes, or the key's limit if shorter. The menu bar shows time remaining and the number of signatures made without another prompt. Click it for the scope and **End now**. Starting another timed approval replaces the first. Locking the screen, sleeping or exiting the agent ends the session.
+
+**Any process running as you can use the approval.** It covers the same key and either the same verified SSH host key (all usernames) or the same SSHSIG namespace (for example, all `git` signatures). SSH logins need a verified connection binding and a host key listed in `known_hosts`. Requests marked as forwarded, software keys and system-dialog approvals stay single-use.
+
+The duration is a maximum. If the enclave rejects a reused context, that request fails and the session ends. Retry to approve again. Run `paprika status --audit` to see the opening Touch ID signature and subsequent session signatures grouped by ID.
+
 ### Remove a key or uninstall
 
 `paprika delete github` permanently deletes the key. Make sure you still have another way into any account or server that uses it. To stop the background agent and remove its launchd entry while keeping your keys, use `paprika uninstall`.
@@ -122,6 +138,7 @@ log show --predicate 'subsystem == "com.paprika.agent"' --last 1h
 | Command | What it does |
 |---|---|
 | `paprika generate NAME` | Create a key. See [Key types](#key-types) for `--curve` and `--pq`. |
+| `paprika session NAME 10m\|off` | Set or disable [timed approvals](#timed-approvals). |
 | `paprika show NAME` | Print the public key, or its fingerprint with `--fingerprint`. |
 | `paprika delete NAME` | Permanently delete a key. |
 | `paprika git-setup [NAME]` | Configure Git to sign commits with a key. |
@@ -150,7 +167,7 @@ Run `paprika help COMMAND` for the options of any command.
 ## Threat model
 
 - **Enclave keys stay in the enclave.** A P-384 or P-256 private key is tied to your Mac and can't be exported or backed up. A `--pq` key is the exception: it signs in software.
-- **Each signature needs Touch ID.** One approval covers one signature. Paprika draws the window, and macOS and the Secure Enclave check your fingerprint.
+- **Touch ID is required by default.** One approval covers one signature unless you explicitly choose a timed approval. Paprika draws the window, and macOS and the Secure Enclave check your fingerprint.
 - **Any process running as you can ask the agent to sign.** Decline requests you didn't expect. The window names the requester as a hint, and Paprika never allows or refuses a request because of it.
 
 Paprika assumes macOS and the Secure Enclave are trusted. Read the full [threat model](docs/threat-model.md). For vulnerability reports, see the [security policy](SECURITY.md).

@@ -58,6 +58,7 @@ public class AgentServer {
     /// Shows each sign request in its own window. Nil leaves the asking
     /// to the system Touch ID dialog.
     private let approver: SignApprover?
+    public let session = SigningSession()
 
     /// Names the server a login is for, from its host key.
     private let knownHosts: KnownHosts
@@ -172,6 +173,7 @@ public class AgentServer {
     /// Stop accepting and drop every client. `paprika serve` just exits;
     /// tests call this so finished servers don't linger.
     public func stop() {
+        session.end()
         acceptQueue.sync {
             acceptSource?.cancel()   // its cancel handler closes the socket
             acceptSource = nil
@@ -566,28 +568,41 @@ public class AgentServer {
         }
         logger.info("signing: \(reason, privacy: .public) with key \(keyName, privacy: .public)")
 
-        let postQuantum = (try? keyManager.isPostQuantum(name: keyName)) == true
+        guard let postQuantum = try? keyManager.isPostQuantum(name: keyName) else { return Self.failure }
         if postQuantum {
             logger.warning("key \(keyName, privacy: .public) is a software post-quantum key: its private key is held in agent memory while signing")
         }
 
-        // One context per request, thrown away after it, so no approval
-        // ever covers a second signature.
-        let authentication = LAContext()
-        defer { authentication.invalidate() }
+        let fingerprint = SSHKeyFormat.fingerprint(blob: keyBlob)
+        let scope: SigningSession.Scope?
+        if approver != nil, !postQuantum,
+           let target = SigningTarget(data: dataToSign, key: keyBlob, destination: destination),
+           let policy = keyManager.sessionPolicy(fingerprint) {
+            scope = .init(fingerprint: fingerprint, target: target, policy: policy)
+        } else {
+            scope = nil
+        }
+        let active = scope.flatMap { session.match($0) }
+        let epoch = session.epoch
+        let authentication = active?.context ?? LAContext()
+        var retained = active != nil
+        defer { if !retained { authentication.invalidate() } }
+        var minutes = 0
 
-        if let approver {
-            let request = SignApprovalRequest(
+        if let approver, active == nil {
+            var request = SignApprovalRequest(
                 action: purpose.action(to: destination?.host),
                 reason: reason,
                 keyName: Self.promptSafe(keyName),
                 keyType: SSHKeyFormat.keyTypeName(blob: keyBlob),
                 keyInEnclave: !postQuantum,
-                fingerprint: SSHKeyFormat.fingerprint(blob: keyBlob),
+                fingerprint: fingerprint,
                 requester: requester,
                 destination: destination)
+            request.sessionTarget = scope?.target.label
+            request.sessionLimit = scope?.policy.minutes ?? 0
             do {
-                try approver.approve(request, context: authentication) { [lock] in
+                minutes = try approver.approve(request, context: authentication) { [lock] in
                     lock.withLock { client.gone }
                 }
             } catch SignApprovalError.unavailable(let why) {
@@ -607,15 +622,27 @@ public class AgentServer {
         let signature: Data
         do {
             signature = try keyManager.sshSignature(
-                data: dataToSign, keyName: keyName, reason: reason, context: authentication)
+                data: dataToSign, keyName: keyName, reason: reason, context: authentication,
+                expectedEnclaveKey: scope == nil ? nil : keyBlob)
         } catch {
+            if active != nil { session.end() }
             logger.error("signing error: \(error.localizedDescription, privacy: .public)")
             return Self.failure
         }
 
         // Only audit on success — a denied Touch ID prompt throws above
         // and we don't want to record "something tried to sign X."
-        auditLog.record(keyName: keyName, data: dataToSign, context: reason)
+        var sessionID = active?.id
+        if let active {
+            session.used(active.id)
+        } else if let scope, minutes > 0, !peerHasLeft(client),
+                  keyManager.sessionPolicy(fingerprint) == scope.policy {
+            sessionID = session.open(scope: scope, name: Self.promptSafe(keyName), minutes: minutes,
+                                     context: authentication, epoch: epoch)
+            retained = sessionID != nil
+        }
+        auditLog.record(keyName: keyName, data: dataToSign, context: reason,
+                        approval: active == nil ? "touch" : "session", session: sessionID)
 
         var responseWriter = SSHWriter()
         responseWriter.write(UInt8(14)) // SSH2_AGENT_SIGN_RESPONSE

@@ -6,6 +6,9 @@ import Security
 import LocalAuthentication
 
 class MockKeyManager: KeyManager {
+    var policy: SessionPolicy?
+    override func sessionPolicy(_ fingerprint: String) -> SessionPolicy? { policy }
+
     // Keep a persistent key for the test session
     private var testKey: SecKey?
     let curve: ECCurve
@@ -44,7 +47,8 @@ class MockKeyManager: KeyManager {
         return SecKeyCopyExternalRepresentation(publicKey, &error) as Data?
     }
     
-    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil) throws -> Data {
+    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil,
+                       expectedEnclaveKey: Data? = nil) throws -> Data {
         guard let key = testKey else {
             throw KeyManagerError.signingFailed("No test key available")
         }
