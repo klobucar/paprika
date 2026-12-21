@@ -100,6 +100,12 @@ Connect with `ssh -A minimac` from the Mac running Paprika. SSH and Git commands
 
 Forward your agent only to hosts you trust. A privileged process on the remote host can send signing requests through the forwarded socket while the session is open. Those requests still prompt for Touch ID. If the remote machine is just a hop on the way to another host, use `ssh -J` to connect through it without forwarding the agent.
 
+### Use your key from Apple Container
+
+With `SSH_AUTH_SOCK` pointing to Paprika, `container run --ssh` forwards the agent into the container. Use `--name mima-dev` to give the container a recognizable name. Otherwise the approval window may show a generated ID.
+
+The approval window keeps the requesting app and programs visible. When Paprika can match the runtime to its host configuration, it lists the container ID, image, and host folder mounted at `/workspace` under **Unverified container details**. Programs running as you can change those details. Any process with access to the forwarded socket can request signatures.
+
 ### Remove a key or uninstall
 
 `paprika delete github` permanently deletes the key. Make sure you still have another way into any account or server that uses it. To stop the background agent and remove its launchd entry while keeping your keys, use `paprika uninstall`.

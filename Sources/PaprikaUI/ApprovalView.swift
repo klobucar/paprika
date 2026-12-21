@@ -135,7 +135,11 @@ struct ApprovalView: View {
                     Text(verbatim: chainLabel)
                         .foregroundStyle(.secondary)
                         .gridColumnAlignment(.trailing)
-                    chainToggle
+                    if request.requester?.unverifiedContainer != nil {
+                        staircase
+                    } else {
+                        chainToggle
+                    }
                 }
                 .font(.callout)
             } else {
@@ -148,6 +152,20 @@ struct ApprovalView: View {
             row("Key", request.keyName)
             row("Type", request.keyType + (request.keyInEnclave ? " · Secure Enclave" : " · software key"))
             row("Fingerprint", request.fingerprint, monospaced: true)
+            if let container = request.requester?.unverifiedContainer {
+                Divider().gridCellUnsizedAxes(.horizontal)
+                GridRow {
+                    Label("Unverified container details", systemImage: "exclamationmark.triangle")
+                        .font(.callout.weight(.semibold))
+                        .gridCellColumns(2)
+                        .gridCellAnchor(.leading)
+                }
+                row("Container", container.id)
+                row("Image", container.image)
+                if let workspace = container.workspace {
+                    row("Workspace", workspace)
+                }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)

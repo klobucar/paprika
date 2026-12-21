@@ -553,7 +553,7 @@ public class AgentServer {
             logger.notice("refusing to sign: \(String(describing: error), privacy: .public)")
             return Self.failure
         }
-        let requester = client.peerPID.flatMap { PeerProcess.requester(PeerProcess.ancestry(of: $0)) }
+        let requester = client.peerPID.flatMap(PeerProcess.requester(pid:))
         var reason = purpose.reason + (destination?.reasonSuffix ?? "")
         if let requester { reason += ", from \(requester)" }
 
