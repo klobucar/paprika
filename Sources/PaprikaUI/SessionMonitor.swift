@@ -10,6 +10,9 @@ public final class SessionMonitor: NSObject {
     private var timer: Timer?
     /// When the item last flashed for a signature made without a prompt.
     private var flashedAt: Date?
+    /// The last status shown, kept so a session's final signature still
+    /// flashes after the session ends.
+    private var shown: SessionStatus?
     /// Keychain reads stay off the main thread. One check at a time.
     private let checks = DispatchQueue(label: "com.paprika.session-monitor", qos: .utility)
     private var checking = false
@@ -28,7 +31,8 @@ public final class SessionMonitor: NSObject {
             workspace.addObserver(self, selector: #selector(end), name: event, object: nil)
         }
         DistributedNotificationCenter.default().addObserver(
-            self, selector: #selector(end), name: .init("com.apple.screenIsLocked"), object: nil)
+            self, selector: #selector(end), name: .init("com.apple.screenIsLocked"), object: nil,
+            suspensionBehavior: .deliverImmediately)
         session.observe { [weak self] signed in
             if signed { self?.flash() }
             self?.redraw()
@@ -42,6 +46,7 @@ public final class SessionMonitor: NSObject {
     }
 
     @objc private func end(_ sender: Any) {
+        flashedAt = nil
         session.end()
         redraw()
     }
@@ -71,7 +76,9 @@ public final class SessionMonitor: NSObject {
     }
 
     private func redraw() {
-        guard let status = session.status else {
+        let flashing = flashedAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
+        guard let status = session.status ?? (flashing ? shown : nil) else {
+            shown = nil
             if let item { NSStatusBar.system.removeStatusItem(item) }
             timer?.invalidate()
             timer = nil
@@ -85,9 +92,9 @@ public final class SessionMonitor: NSObject {
             item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         }
         guard let item, let button = item.button else { return }
+        shown = status
 
         let time = String(format: "%d:%02d", status.seconds / 60, status.seconds % 60)
-        let flashing = flashedAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
         button.image = NSImage(systemSymbolName: flashing ? "key.radiowaves.forward.fill" : "key.fill",
                                accessibilityDescription: "Paprika session")
         button.imagePosition = .imageLeading

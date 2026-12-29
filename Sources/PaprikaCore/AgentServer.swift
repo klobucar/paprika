@@ -104,6 +104,9 @@ public class AgentServer {
         var gone = false              // guarded by server lock
         /// The connections this client has said it is signing for.
         var bindings = SessionBindings()  // work queue only
+        /// Set when ssh tried to bind this connection and Paprika refused:
+        /// it may be forwarded, so it never gets a timed approval.
+        var bindRefused = false  // work queue only
 
         init(fd: Int32, peerPID: pid_t?) {
             self.fd = fd
@@ -513,6 +516,7 @@ public class AgentServer {
             send(Self.success, to: client)
         } catch {
             logger.info("session-bind refused: \(String(describing: error), privacy: .public)")
+            client.bindRefused = true
             sendFailure(to: client)
         }
     }
@@ -590,7 +594,7 @@ public class AgentServer {
         let fingerprint = SSHKeyFormat.fingerprint(blob: keyBlob)
         let scope: SigningSession.Scope?
         let origin: PeerProcess.Origin?
-        if approver != nil, !postQuantum,
+        if approver != nil, !postQuantum, !client.bindRefused,
            let target = SigningTarget(data: dataToSign, key: keyBlob, destination: destination),
            let limit = keyManager.sessionPolicy(fingerprint)?.limit(for: target),
            let pid = client.peerPID, let started = client.peerStarted,

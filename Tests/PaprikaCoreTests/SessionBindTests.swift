@@ -387,6 +387,38 @@ final class SignDestinationTests: XCTestCase {
         XCTAssertEqual([user, host], ["root", "server"])
     }
 
+    func testConnectionWithARefusedBindingNeverUsesASession() throws {
+        let manager = RecordingKeyManager()
+        manager.policy = gitPolicy(15, 15)
+        let approver = ScriptedApprover()
+        approver.choice = SessionAllowance(minutes: 10, signatures: 10)
+        let path = try startServer(manager, approver: approver)
+        var commit = SSHWriter()
+        commit.writeRaw(Data("SSHSIG".utf8))
+        commit.write("git")
+        commit.write("")
+        commit.write("sha256")
+        commit.write(Data(repeating: 1, count: 32))
+        let request = try signRequest(for: manager, data: commit.data)
+        let id = Data(UUID().uuidString.utf8)
+        // A forwarding binding Paprika can't verify: ssh carries on without it.
+        let refused = try TestHost.ed25519().bind(id, forwarding: true, signature: TestHost.ed25519().sign(id))
+        offMain {
+            let local = try RawAgentClient(path: path)
+            local.send(agentFrame(request))
+            XCTAssertEqual(local.readFrame()?.first, 14)   // opens a session
+            let maybeForwarded = try RawAgentClient(path: path)
+            maybeForwarded.send(agentFrame(refused))
+            XCTAssertEqual(maybeForwarded.readFrame(), Data([5]))
+            maybeForwarded.send(agentFrame(request))
+            XCTAssertEqual(maybeForwarded.readFrame()?.first, 14)
+            local.send(agentFrame(request))
+            XCTAssertEqual(local.readFrame()?.first, 14)   // still covered
+        }
+        XCTAssertEqual(approver.requests.map { $0.session != nil }, [true, false],
+                       "the refused connection asks, without a session on offer")
+    }
+
     func testLoginNamesItsHost() throws {
         let keyManager = RecordingKeyManager()
         let approver = ScriptedApprover()

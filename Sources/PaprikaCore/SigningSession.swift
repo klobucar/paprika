@@ -76,18 +76,29 @@ struct SessionPolicy: Codable, Equatable {
          kSecAttrAccount as String: fingerprint]
     }
 
-    /// Nil when the key allows no timed approvals, or its item can't be
-    /// read or doesn't hold a valid policy: unreadable means off.
+    /// For the agent: nil when the key allows no timed approvals, or its
+    /// item can't be read or doesn't hold a valid policy. Unreadable
+    /// means off.
     static func read(_ fingerprint: String) -> Self? {
+        (try? load(fingerprint)) ?? nil
+    }
+
+    /// For changing and showing settings: nil only when there is no item,
+    /// so a failed read is reported, not taken for "off".
+    static func load(_ fingerprint: String) throws -> Self? {
         var query = query(fingerprint)
         query[kSecReturnData as String] = true
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let policy = try? JSONDecoder().decode(Self.self, from: data),
-              policy.git != nil || policy.ssh != nil,
-              [policy.git, policy.ssh].allSatisfy({ $0?.allowance.isValid ?? true }) else { return nil }
-        return policy
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
+        let policy = try JSONDecoder().decode(Self.self, from: data)
+        guard [policy.git, policy.ssh].allSatisfy({ $0?.allowance.isValid ?? true }) else {
+            throw KeyManagerError.unexpectedData
+        }
+        return policy.git == nil && policy.ssh == nil ? nil : policy
     }
 
     /// Stores `policy`, or removes the item when it allows nothing.
@@ -125,7 +136,7 @@ public enum SessionChange: Equatable, Sendable {
 extension KeyManager {
     /// The key's ceilings, for showing. Nil for a kind that's off.
     public func sessionLimits(name: String) throws -> (git: SessionAllowance?, ssh: SessionAllowance?) {
-        let policy = SessionPolicy.read(try sessionFingerprint(name: name))
+        let policy = try SessionPolicy.load(try sessionFingerprint(name: name))
         return (policy?.git?.allowance, policy?.ssh?.allowance)
     }
 
@@ -149,7 +160,7 @@ extension KeyManager {
                 + "with \(AgentServer.promptSafe(name)), up to \(allowing.joined(separator: " / "))"
             try Self.requireTouchID(reason)
         }
-        var policy = SessionPolicy.read(fingerprint) ?? SessionPolicy()
+        var policy = try SessionPolicy.load(fingerprint) ?? SessionPolicy()
         func apply(_ change: SessionChange, to limit: inout SessionPolicy.Limit?) {
             switch change {
             case .keep: break
