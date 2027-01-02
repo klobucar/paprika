@@ -831,14 +831,14 @@ enum SignPurpose: Equatable {
     func action(to host: SignDestination.Host?) -> String {
         guard case .login(let user, let service) = self, let host else { return plainAction }
         let extra = service == "ssh-connection" ? "" : " (\(service))"
-        if host.revoked {
-            return "SSH login as \(user)\(extra) to a host with a revoked key"
-        }
+        // What is wrong with the host comes before the user name, which
+        // the client chose: a long one mustn't push the warning out of view.
+        let who = ", as \(user)\(extra)"
+        if host.revoked { return "SSH login to a host with a revoked key" + who }
         if host.names.isEmpty {
-            let prefix = "SSH login as \(user)\(extra) to a host "
-            if host.known { return prefix + "with a hashed name" }
-            if host.lookupIncomplete { return prefix + "with an incomplete known_hosts check" }
-            return prefix + "not in known_hosts"
+            if host.known { return "SSH login to a host with a hashed name" + who }
+            if host.lookupIncomplete { return "SSH login to a host with an incomplete known_hosts check" + who }
+            return "SSH login to a host not in known_hosts" + who
         }
         return "SSH login to \(host.displayName) as \(user)\(extra)"
     }

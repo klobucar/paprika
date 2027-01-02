@@ -208,6 +208,25 @@ struct ApprovalView: View {
             row("Forwarded via", destination.forwardedThrough.map(\.displayName).joined(separator: " → "),
                 help: destination.forwardedThrough.map(Self.describe).joined(separator: "\n"))
         }
+        // Said in the window, not only in a tooltip.
+        let hosts = [destination.host].compactMap { $0 } + destination.forwardedThrough
+        if let warning = Self.warning(for: hosts) {
+            GridRow {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .gridCellColumns(2)
+                    .gridCellAnchor(.leading)
+            }
+        }
+    }
+
+    /// Revocation first: it's the one that means "don't".
+    static func warning(for hosts: [SignDestination.Host]) -> String? {
+        if hosts.contains(where: \.revoked) { return "known_hosts revokes a host key on this route" }
+        if hosts.contains(where: \.lookupIncomplete) { return "Paprika couldn't read all of known_hosts" }
+        return nil
     }
 
     /// Every name known_hosts has for a server, and its key.

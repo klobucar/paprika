@@ -556,7 +556,7 @@ final class SignDestinationTests: XCTestCase {
         let request = try XCTUnwrap(approver.requests.first)
         XCTAssertEqual(request.destination?.host, .init(
             names: [], known: false, fingerprint: stranger.fingerprint, keyType: "ECDSA P-256"))
-        XCTAssertEqual(request.action, "SSH login as root to a host not in known_hosts")
+        XCTAssertEqual(request.action, "SSH login to a host not in known_hosts, as root")
         XCTAssertTrue(request.reason.contains(" to host \(stranger.fingerprint), from "), request.reason)
     }
 

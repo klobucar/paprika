@@ -33,8 +33,11 @@ public struct SignDestination: Equatable, Sendable {
             self.keyType = keyType
         }
 
-        /// The first name, or else the fingerprint.
-        public var displayName: String { names.first ?? fingerprint }
+        /// The first name, or else the fingerprint. A revoked key is never
+        /// shown by name alone, wherever the name ends up.
+        public var displayName: String {
+            revoked ? "revoked key \(fingerprint)" : names.first ?? fingerprint
+        }
     }
 
     /// True for a login, which has a server to name. False for any other
@@ -58,7 +61,7 @@ public struct SignDestination: Equatable, Sendable {
     var reasonSuffix: String {
         var suffix = ""
         if let host {
-            suffix += host.names.isEmpty ? " to host \(host.fingerprint)" : " to \(host.displayName)"
+            suffix += host.names.isEmpty && !host.revoked ? " to host \(host.fingerprint)" : " to \(host.displayName)"
         }
         if !forwardedThrough.isEmpty {
             suffix += (host == nil ? ", forwarded via " : " via ")
