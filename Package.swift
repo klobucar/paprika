@@ -37,7 +37,10 @@ let package = Package(
         .target(
             name: "PaprikaUI",
             dependencies: ["PaprikaCore"],
-            resources: [.embedInCode("Resources/PaprikaLogo.png")]
+            resources: [
+                .embedInCode("Resources/PaprikaLogo.png"),
+                .embedInCode("Resources/PaprikaMenu.png"),
+            ]
         ),
         .executableTarget(
             name: "paprika",

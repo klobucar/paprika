@@ -74,7 +74,7 @@ final class SessionMonitorTests: XCTestCase {
         let monitor = SessionMonitor(session, workspace: NotificationCenter(), screen: NotificationCenter())
         open(session)
         let status = try XCTUnwrap(session.status)
-        let menu = monitor.menu(for: status, time: "4:30")
+        let menu = monitor.updateMenu(for: status, time: "4:30")
         XCTAssertTrue(menu.items.contains { $0.title.hasSuffix("   git") })
         XCTAssertEqual(SessionMonitor.title(for: status, time: "4:30", flashing: false), "1/2 · 4:30")
         let end = try XCTUnwrap(menu.items.last)
@@ -85,13 +85,64 @@ final class SessionMonitorTests: XCTestCase {
     }
 
     @MainActor
+    func testMenuUpdatesVisibleLabelInPlaceWithoutDimmingText() throws {
+        let session = SigningSession(currentPolicy: { _ in nil })
+        let monitor = SessionMonitor(session, workspace: NotificationCenter(), screen: NotificationCenter())
+        open(session)
+        let status = try XCTUnwrap(session.status)
+        let menu = monitor.updateMenu(for: status, time: "4:30")
+        let row = try XCTUnwrap(menu.items.first { $0.title.contains("4:30 left") })
+        let label = try XCTUnwrap(row.view?.subviews.first as? NSTextField)
+        XCTAssertEqual(label.textColor, .labelColor)
+        XCTAssertFalse(row.isEnabled)
+        XCTAssertNil(row.action)
+        XCTAssertGreaterThan(try XCTUnwrap(row.view).frame.height, 10)
+        let next = monitor.updateMenu(for: status, time: "4:29")
+        XCTAssertTrue(menu === next)
+        XCTAssertTrue(row.menu === next)
+        XCTAssertEqual(label.stringValue, "4:29 left · 1 of 2 signatures")
+        XCTAssertEqual(label.stringValue, row.title)
+        XCTAssertEqual(next.items.filter { $0.title == "End session now" }.count, 1)
+    }
+
+    @MainActor
+    func testOpenMenuFollowsFinalSignatureAndReplacement() throws {
+        let session = SigningSession(currentPolicy: { _ in nil })
+        let monitor = SessionMonitor(session, workspace: NotificationCenter(), screen: NotificationCenter())
+        open(session)
+        let initial = try XCTUnwrap(session.status)
+        let menu = monitor.updateMenu(for: initial, time: "4:30")
+        let final = SessionStatus(keyName: "work", kind: .git, seconds: 260, used: 2, signatures: 2,
+                                  recent: initial.recent + [.init(at: Date(), requester: "last")])
+        monitor.updateMenu(for: final, time: "4:20")
+        XCTAssertTrue(menu.items.contains { $0.title.hasSuffix("   last") })
+        XCTAssertNil(menu.item(withTitle: "End session now"))
+        let replacement = SessionStatus(keyName: "new", kind: .ssh(user: "dev", host: "server", fingerprint: "id"),
+                                        seconds: 120, used: 1, signatures: 3, recent: initial.recent)
+        monitor.updateMenu(for: replacement, time: "2:00")
+        XCTAssertFalse(menu.items.contains { $0.title.hasSuffix("   last") })
+        XCTAssertNotNil(menu.item(withTitle: "dev at server"))
+        XCTAssertNil(menu.item(withTitle: "Every repository"))
+        XCTAssertEqual(menu.items.last?.title, "End session now")
+    }
+
+    @MainActor
+    func testPaprikaMenuIconIsTemplate() throws {
+        let image = try XCTUnwrap(SessionMonitor.icon)
+        XCTAssertTrue(image.isValid)
+        XCTAssertTrue(image.isTemplate)
+        XCTAssertEqual(image.size, NSSize(width: 18, height: 18))
+        XCTAssertEqual(image.accessibilityDescription, "Paprika session")
+    }
+
+    @MainActor
     func testFinalFlashShowsFullCountAndNoRevokeAction() {
         let session = SigningSession(currentPolicy: { _ in nil })
         let monitor = SessionMonitor(session, workspace: NotificationCenter(), screen: NotificationCenter())
         let status = SessionStatus(keyName: "key", kind: .git, seconds: 60, used: 2, signatures: 2,
                                    recent: [.init(at: Date(), requester: "last")])
         XCTAssertEqual(SessionMonitor.title(for: status, time: "1:00", flashing: true), "Signed · 2/2")
-        let menu = monitor.menu(for: status, time: "1:00")
+        let menu = monitor.updateMenu(for: status, time: "1:00")
         XCTAssertTrue(menu.items.contains { $0.title.hasSuffix("   last") })
         XCTAssertNil(menu.item(withTitle: "End session now"))
     }

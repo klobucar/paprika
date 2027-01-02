@@ -8,6 +8,15 @@ public final class SessionMonitor: NSObject {
     private let session: SigningSession
     private var item: NSStatusItem?
     private var timer: Timer?
+    private let sessionMenu = NSMenu()
+    static let icon: NSImage? = {
+        let image = NSImage(data: Data(PackageResources.PaprikaMenu_png))
+        image?.size = NSSize(width: 18, height: 18)
+        image?.isTemplate = true
+        image?.accessibilityDescription = "Paprika session"
+        return image
+    }()
+
     /// When the item last flashed for a signature made without a prompt.
     private var flashedAt: Date?
     private var finalStatus: SessionStatus?
@@ -96,6 +105,8 @@ public final class SessionMonitor: NSObject {
         let flashing = flashedAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
         guard let status = session.status ?? (flashing ? finalStatus : nil) else {
             finalStatus = nil
+            sessionMenu.cancelTracking()
+            sessionMenu.removeAllItems()
             if let item { NSStatusBar.system.removeStatusItem(item) }
             timer?.invalidate()
             timer = nil
@@ -107,17 +118,17 @@ public final class SessionMonitor: NSObject {
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
             item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item?.button?.image = Self.icon
+            item?.button?.imagePosition = .imageLeading
+            item?.menu = sessionMenu
         }
-        guard let item, let button = item.button else { return }
+        guard let button = item?.button else { return }
 
         let time = String(format: "%d:%02d", status.seconds / 60, status.seconds % 60)
-        button.image = NSImage(systemSymbolName: flashing ? "key.radiowaves.forward.fill" : "key.fill",
-                               accessibilityDescription: "Paprika session")
-        button.imagePosition = .imageLeading
         button.title = Self.title(for: status, time: time, flashing: flashing)
         button.contentTintColor = flashing ? .systemOrange : nil
         button.toolTip = "\(status.used) of \(status.signatures) signatures used, \(time) left"
-        item.menu = menu(for: status, time: time)
+        updateMenu(for: status, time: time)
     }
 
     static func title(for status: SessionStatus, time: String, flashing: Bool) -> String {
@@ -125,16 +136,23 @@ public final class SessionMonitor: NSObject {
         return flashing ? "Signed · \(count)" : "\(count) · \(time)"
     }
 
-    func menu(for status: SessionStatus, time: String) -> NSMenu {
-        let menu = NSMenu()
-        func line(_ title: String, header: Bool = false) {
-            let entry = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            entry.isEnabled = false
-            if header {
-                entry.attributedTitle = NSAttributedString(
-                    string: title, attributes: [.font: NSFont.menuFont(ofSize: 0).bold])
+    /// AppKit keeps tracking the menu it opened. Update its labels in place
+    /// on the common-mode timer, including while the user is in the menu.
+    @discardableResult
+    func updateMenu(for status: SessionStatus, time: String) -> NSMenu {
+        let menu = sessionMenu
+        let canEnd = status.used < status.signatures
+        var index = 0
+        func line(_ text: String, header: Bool = false) {
+            let row: MenuLine
+            if index < menu.numberOfItems, let existing = menu.item(at: index) as? MenuLine {
+                row = existing
+            } else {
+                row = MenuLine(header: header)
+                menu.insertItem(row, at: index)
             }
-            menu.addItem(entry)
+            row.update(text)
+            index += 1
         }
         switch status.kind {
         case .git:
@@ -144,21 +162,56 @@ public final class SessionMonitor: NSObject {
             line("SSH login session", header: true)
             line("\(user) at \(host)")
         }
-        line("\(status.keyName) · \(time) left · \(status.used) of \(status.signatures) signatures")
-        menu.addItem(.separator())
+        line(status.keyName)
+        line("\(time) left · \(status.used) of \(status.signatures) signatures")
+        if index == menu.numberOfItems { menu.addItem(.separator()) }
+        index += 1
         line("Recent signatures", header: true)
         for use in status.recent.reversed() {
             let who = use.requester.isEmpty ? "unknown program" : use.requester
             line("\(Self.clock.string(from: use.at))   \(who)")
         }
-        if status.used < status.signatures {
+        // The history shrinks when another session replaces this one.
+        while index < menu.numberOfItems, menu.item(at: index) is MenuLine {
+            menu.removeItem(at: index)
+        }
+        if canEnd && index == menu.numberOfItems {
             menu.addItem(.separator())
             menu.addItem(withTitle: "End session now", action: #selector(end), keyEquivalent: "").target = self
+        } else if !canEnd {
+            while menu.numberOfItems > index { menu.removeItem(at: index) }
         }
         return menu
     }
 }
 
-private extension NSFont {
-    var bold: NSFont { NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask) }
+/// A read-only label keeps normal text contrast without acting like a command.
+private final class MenuLine: NSMenuItem {
+    private let label = NSTextField(labelWithString: "")
+
+    init(header: Bool = false) {
+        super.init(title: "", action: nil, keyEquivalent: "")
+        isEnabled = false
+        let font = NSFont.menuFont(ofSize: 0)
+        label.font = header ? NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) : font
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingMiddle
+        label.maximumNumberOfLines = 1
+        let row = NSStackView(views: [label])
+        row.alignment = .centerY
+        row.edgeInsets = NSEdgeInsets(top: 3, left: 16, bottom: 3, right: 16)
+        view = row
+    }
+
+    required init(coder: NSCoder) { fatalError("MenuLine is created programmatically") }
+
+    func update(_ text: String) {
+        guard title != text else { return }
+        title = text
+        label.stringValue = text
+        if let view {
+            let size = view.fittingSize
+            view.setFrameSize(NSSize(width: min(480, size.width), height: size.height))
+        }
+    }
 }
