@@ -47,16 +47,10 @@ class MockKeyManager: KeyManager {
         return SecKeyCopyExternalRepresentation(publicKey, &error) as Data?
     }
     
-    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil,
-                       expectedEnclaveKey: Data? = nil) throws -> Data {
-        guard let key = testKey else {
-            throw KeyManagerError.signingFailed("No test key available")
-        }
-        var error: Unmanaged<CFError>?
-        guard let signature = SecKeyCreateSignature(key, curve.signatureAlgorithm, data as CFData, &error) else {
-            throw KeyManagerError.signingFailed(error?.takeRetainedValue().localizedDescription ?? "Error")
-        }
-        return signature as Data
+    // Keep production key matching and signature creation under test.
+    override func signingKey(name: String, context: LAContext) throws -> SecKey {
+        guard let key = try getKey(name: name) else { throw KeyManagerError.itemNotFound }
+        return key
     }
 }
 
@@ -228,14 +222,17 @@ final class AuditLogTests: XCTestCase {
 
         let log = AuditLog(path: path)
         log.record(keyName: "test", data: Data("first".utf8), context: "ctx one")
-        log.record(keyName: "test", data: Data("second".utf8), context: "ctx two")
-        log.record(keyName: "test", data: Data("third".utf8), context: "ctx three")
+        let session = UUID()
+        log.record(keyName: "test", data: Data("second".utf8), context: "ctx two", approval: "touch", session: session)
+        log.record(keyName: "test", data: Data("third".utf8), context: "ctx three", approval: "session", session: session)
 
         let entries = log.readAll()
         let rawLines = log.readRawLines()
         XCTAssertEqual(entries.count, 3)
         XCTAssertEqual(rawLines.count, 3)
 
+        XCTAssertEqual(entries.map(\.approval), [nil, "touch", "session"])
+        XCTAssertEqual(entries.map(\.session), [nil, session, session])
         XCTAssertEqual(entries[0].key, "test")
         XCTAssertEqual(entries[0].context, "ctx one")
         XCTAssertEqual(entries[1].context, "ctx two")

@@ -12,6 +12,7 @@ struct UserAuthRequest: Equatable {
     let sessionID: Data
     /// As the client sent them; not yet safe to show.
     let user: String
+    let userBytes: Data
     let service: String
     /// The server's host key, from a hostbound request.
     let hostKey: Data?
@@ -22,12 +23,13 @@ struct UserAuthRequest: Equatable {
         var reader = SSHReader(data: data)
         guard let sessionID = try? reader.readData(),
               let msgType = try? reader.readByte(), msgType == 50,      // USERAUTH_REQUEST
-              let user = try? reader.readString(),
+              let userBytes = try? reader.readData(), let user = String(data: userBytes, encoding: .utf8),
               let service = try? reader.readString(),
               let method = try? reader.readString(),
               method == "publickey" || method == "publickey-hostbound-v00@openssh.com" else { return nil }
         self.sessionID = sessionID
         self.user = user
+        self.userBytes = userBytes
         self.service = service
         let signed = try? reader.readByte()
         let algorithm = try? reader.readData()

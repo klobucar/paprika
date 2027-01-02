@@ -68,62 +68,6 @@ struct SessionPolicy: Codable, Equatable {
         case .host: return ssh
         }
     }
-
-    private static func query(_ fingerprint: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecUseDataProtectionKeychain as String: true,
-         kSecAttrService as String: "com.paprika.signing-sessions",
-         kSecAttrAccount as String: fingerprint]
-    }
-
-    /// For the agent: nil when the key allows no timed approvals, or its
-    /// item can't be read or doesn't hold a valid policy. Unreadable
-    /// means off.
-    static func read(_ fingerprint: String) -> Self? {
-        (try? load(fingerprint)) ?? nil
-    }
-
-    /// For changing and showing settings: nil only when there is no item,
-    /// so a failed read is reported, not taken for "off".
-    static func load(_ fingerprint: String) throws -> Self? {
-        var query = query(fingerprint)
-        query[kSecReturnData as String] = true
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
-        }
-        let policy = try JSONDecoder().decode(Self.self, from: data)
-        guard [policy.git, policy.ssh].allSatisfy({ $0?.allowance.isValid ?? true }) else {
-            throw KeyManagerError.unexpectedData
-        }
-        return policy.git == nil && policy.ssh == nil ? nil : policy
-    }
-
-    /// Stores `policy`, or removes the item when it allows nothing.
-    static func write(_ policy: Self?, for fingerprint: String) throws {
-        var query = query(fingerprint)
-        let status: OSStatus
-        if let policy, policy.git != nil || policy.ssh != nil {
-            let data = try JSONEncoder().encode(policy)
-            let update = [kSecValueData as String: data]
-            let result = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-            if result == errSecItemNotFound {
-                query[kSecValueData as String] = data
-                query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-                status = SecItemAdd(query as CFDictionary, nil)
-            } else {
-                status = result
-            }
-        } else {
-            status = SecItemDelete(query as CFDictionary)
-            if status == errSecItemNotFound { return }
-        }
-        guard status == errSecSuccess else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
-        }
-    }
 }
 
 /// A change to one kind of timed approval for a key.
@@ -136,7 +80,7 @@ public enum SessionChange: Equatable, Sendable {
 extension KeyManager {
     /// The key's ceilings, for showing. Nil for a kind that's off.
     public func sessionLimits(name: String) throws -> (git: SessionAllowance?, ssh: SessionAllowance?) {
-        let policy = try SessionPolicy.load(try sessionFingerprint(name: name))
+        let policy = try SessionPolicyStore.keychain.load(try sessionFingerprint(name: name))
         return (policy?.git?.allowance, policy?.ssh?.allowance)
     }
 
@@ -152,6 +96,9 @@ extension KeyManager {
             throw KeyManagerError.unexpectedData
         }
         if !allowing.isEmpty {
+            guard CodeSignatureCheck.permitsSigningSessions else {
+                throw CodeSignatureCheck.Problem.unsafeSessionBuild
+            }
             let kinds = [git, ssh].enumerated().compactMap { index, change -> String? in
                 guard case .allow = change else { return nil }
                 return index == 0 ? "Git signing" : "SSH logins"
@@ -160,17 +107,7 @@ extension KeyManager {
                 + "with \(AgentServer.promptSafe(name)), up to \(allowing.joined(separator: " / "))"
             try Self.requireTouchID(reason)
         }
-        var policy = try SessionPolicy.load(fingerprint) ?? SessionPolicy()
-        func apply(_ change: SessionChange, to limit: inout SessionPolicy.Limit?) {
-            switch change {
-            case .keep: break
-            case .off: limit = nil
-            case .allow(let allowance): limit = .init(allowance)
-            }
-        }
-        apply(git, to: &policy.git)
-        apply(ssh, to: &policy.ssh)
-        try SessionPolicy.write(policy, for: fingerprint)
+        try SessionPolicyStore.keychain.update(fingerprint, git: git, ssh: ssh)
     }
 
     private func sessionFingerprint(name: String) throws -> String {
@@ -199,15 +136,15 @@ extension KeyManager {
 enum SigningTarget: Equatable {
     /// SSH logins to one verified host key, as one account. `user` is as
     /// the client sent it; `name` is for showing only.
-    case host(fingerprint: String, user: String, name: String)
+    case host(fingerprint: String, user: Data, name: String)
     /// Git signatures. SSHSIG carries only a namespace and a digest, so
     /// this is every repository: Paprika can't tell which one.
     case git
 
     var label: String {
-        switch self {
-        case .host(let fingerprint, let user, let name):
-            return "SSH logins as \(AgentServer.promptSafe(user, limit: 32)) to \(name) (\(fingerprint))"
+        switch kind {
+        case .ssh(let user, let name, let fingerprint):
+            return "SSH logins as \(user) to \(name) (\(fingerprint))"
         case .git:
             return "Git signatures in every repository"
         }
@@ -218,7 +155,8 @@ enum SigningTarget: Equatable {
     var kind: SessionKind {
         switch self {
         case .host(let fingerprint, let user, let name):
-            return .ssh(user: AgentServer.promptSafe(user, limit: 32), host: name, fingerprint: fingerprint)
+            let displayUser = AgentServer.promptSafe(String(decoding: user, as: UTF8.self), limit: 32)
+            return .ssh(user: displayUser, host: name, fingerprint: fingerprint)
         case .git:
             return .git
         }
@@ -233,7 +171,7 @@ enum SigningTarget: Equatable {
                   login.service == "ssh-connection", login.signingKey == key else { return nil }
             // SessionBindings.route already checked any embedded host key.
             let name = host.names.first.map { AgentServer.promptSafe($0) } ?? "a known host"
-            self = .host(fingerprint: host.fingerprint, user: login.user, name: name)
+            self = .host(fingerprint: host.fingerprint, user: login.userBytes, name: name)
         } else {
             guard data.starts(with: "SSHSIG".utf8) else { return nil }
             var reader = SSHReader(data: Data(data.dropFirst(6)))
@@ -293,46 +231,64 @@ public final class SigningSession: @unchecked Sendable {
         let deadline: ContinuousClock.Instant
         var used = 1
         var recent: [SessionStatus.Use]
+        var pending: String?
+
+        func snapshot(remaining: Duration) -> SessionStatus {
+            SessionStatus(keyName: name, kind: scope.target.kind,
+                          seconds: max(0, Int(remaining.components.seconds) + 1),
+                          used: used - (pending == nil ? 0 : 1), signatures: allowance.signatures,
+                          recent: recent)
+        }
 
         var exhausted: Bool { used >= allowance.signatures }
     }
 
     static let recentLimit = 8
 
+    public enum Event: Sendable {
+        case opened
+        case signed(SessionStatus)
+        case ended
+    }
+
     private let lock = NSLock()
     private var grant: Grant?
     private var generation = UUID()
-    private var onChange: (@Sendable (_ signed: Bool) -> Void)?
+    private var onChange: (@Sendable (Event) -> Void)?
     /// Reads a key's policy now, by fingerprint.
     private let currentPolicy: (String) -> SessionPolicy?
 
-    public convenience init() { self.init(currentPolicy: { SessionPolicy.read($0) }) }
+    public convenience init() { self.init(currentPolicy: { SessionPolicyStore.keychain.read($0) }) }
 
     init(currentPolicy: @escaping (String) -> SessionPolicy?) {
         self.currentPolicy = currentPolicy
     }
     deinit { end() }
 
-    /// Called on the main queue when a session opens (`false`) or signs
-    /// without a prompt (`true`).
-    public func observe(_ action: @escaping @Sendable (_ signed: Bool) -> Void) {
+    /// Events arrive on the main queue. A successful reuse carries its own snapshot, even on the last use.
+    public func observe(_ action: @escaping @Sendable (Event) -> Void) {
         lock.withLock { onChange = action }
     }
 
     var epoch: UUID { lock.withLock { generation } }
 
     public func end() {
-        lock.withLock { clear() }
+        lock.withLock {
+            // Only explicit revocation (including lock and sleep) cancels
+            // an unrelated prompt. Its own policy is checked before open.
+            generation = UUID()
+            clear()
+            notify(.ended)
+        }
     }
 
     private func clear() {
-        generation = UUID()
         grant?.context.invalidate()
         grant = nil
     }
 
-    private func notify(signed: Bool) {
-        if let onChange { DispatchQueue.main.async { onChange(signed) } }
+    private func notify(_ event: Event) {
+        if let onChange { DispatchQueue.main.async { onChange(event) } }
     }
 
     /// Ends the grant if its key's policy for that kind has been turned
@@ -359,7 +315,7 @@ public final class SigningSession: @unchecked Sendable {
                                deadline: .now + .seconds(allowance.minutes * 60),
                                recent: [.init(at: Date(), requester: requester)])
             grant = active
-            notify(signed: false)
+            notify(.opened)
             return active.id
         }
     }
@@ -368,7 +324,7 @@ public final class SigningSession: @unchecked Sendable {
     /// nil to ask. Call `settle` once the signature is made.
     func claim(_ scope: Scope, requester: String, now: ContinuousClock.Instant = .now) -> Grant? {
         lock.withLock {
-            guard let current = grant else { return nil }
+            guard let current = grant, current.pending == nil else { return nil }
             if now >= current.deadline || current.exhausted ||
                 (current.scope.fingerprint == scope.fingerprint && current.scope.target.isGit == scope.target.isGit
                     && current.scope.limit != scope.limit) {
@@ -377,19 +333,22 @@ public final class SigningSession: @unchecked Sendable {
             }
             guard current.scope == scope else { return nil }
             grant?.used += 1
-            grant?.recent.append(.init(at: Date(), requester: requester))
-            if let count = grant?.recent.count, count > Self.recentLimit {
-                grant?.recent.removeFirst(count - Self.recentLimit)
-            }
-            notify(signed: true)
+            grant?.pending = requester
             return grant
         }
     }
 
-    /// Ends grant `id` if it has no signatures left.
+    /// Only a successful signature becomes visible to the menu or VoiceOver.
     func settle(_ id: UUID) {
         lock.withLock {
-            if let grant, grant.id == id, grant.exhausted { clear() }
+            guard var active = grant, active.id == id, let requester = active.pending else { return }
+            active.pending = nil
+            active.recent.append(.init(at: Date(), requester: requester))
+            if active.recent.count > Self.recentLimit { active.recent.removeFirst() }
+            let remaining = ContinuousClock.now.duration(to: active.deadline)
+            notify(.signed(active.snapshot(remaining: remaining)))
+            if active.exhausted || remaining <= .zero { clear() }
+            else { grant = active }
         }
     }
 
@@ -398,10 +357,7 @@ public final class SigningSession: @unchecked Sendable {
             guard let grant else { return nil }
             let remaining = ContinuousClock.now.duration(to: grant.deadline)
             guard remaining > .zero else { clear(); return nil }
-            return SessionStatus(keyName: grant.name, kind: grant.scope.target.kind,
-                                 seconds: Int(remaining.components.seconds) + 1,
-                                 used: grant.used, signatures: grant.allowance.signatures,
-                                 recent: grant.recent)
+            return grant.snapshot(remaining: remaining)
         }
     }
 }

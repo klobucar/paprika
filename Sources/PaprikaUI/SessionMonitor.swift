@@ -10,9 +10,9 @@ public final class SessionMonitor: NSObject {
     private var timer: Timer?
     /// When the item last flashed for a signature made without a prompt.
     private var flashedAt: Date?
-    /// The last status shown, kept so a session's final signature still
-    /// flashes after the session ends.
-    private var shown: SessionStatus?
+    private var finalStatus: SessionStatus?
+    private let workspace: NotificationCenter
+    private let screen: NotificationCenter
     /// Keychain reads stay off the main thread. One check at a time.
     private let checks = DispatchQueue(label: "com.paprika.session-monitor", qos: .utility)
     private var checking = false
@@ -22,27 +22,44 @@ public final class SessionMonitor: NSObject {
         return format
     }()
 
-    public init(_ session: SigningSession) {
+    public convenience init(_ session: SigningSession) {
+        self.init(session, workspace: NSWorkspace.shared.notificationCenter, screen: DistributedNotificationCenter.default())
+    }
+
+    init(_ session: SigningSession, workspace: NotificationCenter, screen: NotificationCenter) {
         self.session = session
+        self.workspace = workspace
+        self.screen = screen
         super.init()
-        let workspace = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                       NSWorkspace.sessionDidResignActiveNotification] {
             workspace.addObserver(self, selector: #selector(end), name: event, object: nil)
         }
-        DistributedNotificationCenter.default().addObserver(
-            self, selector: #selector(end), name: .init("com.apple.screenIsLocked"), object: nil,
-            suspensionBehavior: .deliverImmediately)
-        session.observe { [weak self] signed in
-            if signed { self?.flash() }
-            self?.redraw()
+        let locked = Notification.Name("com.apple.screenIsLocked")
+        if let center = screen as? DistributedNotificationCenter {
+            center.addObserver(self, selector: #selector(end), name: locked, object: nil,
+                               suspensionBehavior: .deliverImmediately)
+        } else {
+            screen.addObserver(self, selector: #selector(end), name: locked, object: nil)
+        }
+        session.observe { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .opened, .ended:
+                flashedAt = nil
+                finalStatus = nil
+            case .signed(let snapshot):
+                finalStatus = snapshot.used == snapshot.signatures ? snapshot : nil
+                flash()
+            }
+            redraw()
         }
     }
 
     deinit {
         timer?.invalidate()
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
-        DistributedNotificationCenter.default().removeObserver(self)
+        workspace.removeObserver(self)
+        screen.removeObserver(self)
     }
 
     @objc private func end(_ sender: Any) {
@@ -77,8 +94,8 @@ public final class SessionMonitor: NSObject {
 
     private func redraw() {
         let flashing = flashedAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
-        guard let status = session.status ?? (flashing ? shown : nil) else {
-            shown = nil
+        guard let status = session.status ?? (flashing ? finalStatus : nil) else {
+            finalStatus = nil
             if let item { NSStatusBar.system.removeStatusItem(item) }
             timer?.invalidate()
             timer = nil
@@ -92,20 +109,23 @@ public final class SessionMonitor: NSObject {
             item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         }
         guard let item, let button = item.button else { return }
-        shown = status
 
         let time = String(format: "%d:%02d", status.seconds / 60, status.seconds % 60)
         button.image = NSImage(systemSymbolName: flashing ? "key.radiowaves.forward.fill" : "key.fill",
                                accessibilityDescription: "Paprika session")
         button.imagePosition = .imageLeading
-        button.title = flashing ? "Signed · \(status.used)/\(status.signatures)"
-                                : "\(status.used)/\(status.signatures) · \(time)"
+        button.title = Self.title(for: status, time: time, flashing: flashing)
         button.contentTintColor = flashing ? .systemOrange : nil
         button.toolTip = "\(status.used) of \(status.signatures) signatures used, \(time) left"
         item.menu = menu(for: status, time: time)
     }
 
-    private func menu(for status: SessionStatus, time: String) -> NSMenu {
+    static func title(for status: SessionStatus, time: String, flashing: Bool) -> String {
+        let count = "\(status.used)/\(status.signatures)"
+        return flashing ? "Signed · \(count)" : "\(count) · \(time)"
+    }
+
+    func menu(for status: SessionStatus, time: String) -> NSMenu {
         let menu = NSMenu()
         func line(_ title: String, header: Bool = false) {
             let entry = NSMenuItem(title: title, action: nil, keyEquivalent: "")
@@ -131,8 +151,10 @@ public final class SessionMonitor: NSObject {
             let who = use.requester.isEmpty ? "unknown program" : use.requester
             line("\(Self.clock.string(from: use.at))   \(who)")
         }
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "End session now", action: #selector(end), keyEquivalent: "").target = self
+        if status.used < status.signatures {
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "End session now", action: #selector(end), keyEquivalent: "").target = self
+        }
         return menu
     }
 }

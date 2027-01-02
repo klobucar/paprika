@@ -96,7 +96,8 @@ final class SlowMockKeyManager: MockKeyManager {
                        expectedEnclaveKey: Data? = nil) throws -> Data {
         lock.withLock { calls += 1 }
         usleep(300_000)
-        return try super.sign(data: data, keyName: keyName, reason: reason, context: context)
+        return try super.sign(data: data, keyName: keyName, reason: reason, context: context,
+                              expectedEnclaveKey: expectedEnclaveKey)
     }
 }
 

@@ -16,8 +16,16 @@ struct ApprovalView: View {
     let glyph: NSView
     /// Told the timed approval chosen, or nil for one signature.
     let selectSession: (SessionAllowance?) -> Void
-    @State private var timed = false
-    @State private var choice = 0
+    struct Selection: Equatable {
+        var timed = false
+        var choice = 0
+
+        func allowance(in offer: SessionOffer) -> SessionAllowance? {
+            guard timed, offer.choices.indices.contains(choice) else { return nil }
+            return offer.choices[choice]
+        }
+    }
+    @State private var selection = Selection()
     let deny: () -> Void
 
     /// Whether the programs are listed one to a line.
@@ -294,8 +302,6 @@ struct ApprovalView: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: Actions
-
     // MARK: Timed approval
 
     /// "Allow once" stays selected until the user picks otherwise, and
@@ -304,21 +310,21 @@ struct ApprovalView: View {
     private func sessionChoice(_ offer: SessionOffer) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
-                Picker("Approval", selection: $timed) {
+                Picker("Approval", selection: $selection.timed) {
                     Text("Allow once").tag(false)
                     Text(offer.choices.count == 1 ? Self.describe(offer.choices[0]) : "Allow a session").tag(true)
                 }
                 .pickerStyle(.radioGroup)
                 .labelsHidden()
                 if offer.choices.count > 1 {
-                    Picker("Session", selection: $choice) {
+                    Picker("Session", selection: $selection.choice) {
                         ForEach(offer.choices.indices, id: \.self) { index in
                             Text(Self.describe(offer.choices[index])).tag(index)
                         }
                     }
                     .labelsHidden()
                     .fixedSize()
-                    .disabled(!timed)
+                    .disabled(!selection.timed)
                     .padding(.leading, 20)
                 }
             }
@@ -329,20 +335,15 @@ struct ApprovalView: View {
             Label {
                 disclosure(offer.kind)
                     .font(.callout)
-                    .foregroundStyle(timed ? .primary : .secondary)
+                    .foregroundStyle(selection.timed ? .primary : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(timed ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(selection.timed ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
             }
             .accessibilityElement(children: .combine)
         }
-        .onChange(of: timed) { _, _ in report(offer) }
-        .onChange(of: choice) { _, _ in report(offer) }
-    }
-
-    private func report(_ offer: SessionOffer) {
-        selectSession(timed && offer.choices.indices.contains(choice) ? offer.choices[choice] : nil)
+        .onChange(of: selection) { _, value in selectSession(value.allowance(in: offer)) }
     }
 
     static func describe(_ allowance: SessionAllowance) -> String {

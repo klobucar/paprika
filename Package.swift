@@ -52,5 +52,9 @@ let package = Package(
             name: "PaprikaCoreTests",
             dependencies: ["PaprikaCore"]
         ),
+        .testTarget(
+            name: "PaprikaUITests",
+            dependencies: ["PaprikaUI", "PaprikaCore"]
+        ),
     ]
 )

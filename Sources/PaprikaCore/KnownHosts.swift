@@ -9,7 +9,7 @@ import Foundation
 public struct KnownHosts: Sendable {
     public let files: [URL]
 
-    /// A file longer than this is read only this far.
+    /// Larger files may supply display names but preclude timed approvals.
     static let maxFileLength = 4 * 1024 * 1024
     /// Most names kept for one key.
     static let maxNames = 8
@@ -34,32 +34,47 @@ public struct KnownHosts: Sendable {
     public func host(for hostKey: Data) -> SignDestination.Host {
         var known = false
         var names: [String] = []
+        var eligible = true
         for file in files {
-            guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
-            defer { try? handle.close() }
-            guard let data = try? handle.read(upToCount: Self.maxFileLength) else { continue }
-            let found = Self.names(for: hostKey, in: String(decoding: data, as: UTF8.self))
+            let data: Data
+            do {
+                let handle = try FileHandle(forReadingFrom: file)
+                defer { try? handle.close() }
+                data = try handle.read(upToCount: Self.maxFileLength + 1) ?? Data()
+            } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
+                continue
+            } catch {
+                eligible = false
+                continue
+            }
+            // A partial file may have a revocation beyond the read limit.
+            if data.count > Self.maxFileLength { eligible = false }
+            let found = Self.names(for: hostKey, in: String(decoding: data.prefix(Self.maxFileLength), as: UTF8.self))
+            if found.revoked { eligible = false }
             known = known || found.known
             for name in found.names where !names.contains(name) && names.count < Self.maxNames {
                 names.append(name)
             }
         }
         return SignDestination.Host(
-            names: names, known: known,
+            names: names, known: known && eligible,
             fingerprint: SSHKeyFormat.fingerprint(blob: hostKey),
             keyType: SSHKeyFormat.hostKeyTypeName(blob: hostKey))
     }
 
     /// The names one file's text has for a key. `known` is true even when
     /// a matching line's names are all hashed.
-    static func names(for hostKey: Data, in text: String) -> (known: Bool, names: [String]) {
+    static func names(for hostKey: Data, in text: String) -> (known: Bool, names: [String], revoked: Bool) {
         let wanted = hostKey.base64EncodedString()
         var known = false
         var names: [String] = []
         for line in text.split(whereSeparator: \.isNewline) {
             let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            // hosts, key type, key. A line that starts with a marker is a
-            // certificate authority or a revoked key, not a host's own.
+            // A binding identifies a key, not a hostname. Conservatively
+            // honor any revocation of this key across all aliases and files.
+            if fields.count >= 4, fields[0] == "@revoked", fields[3] == wanted {
+                return (false, [], true)
+            }
             guard fields.count >= 3, let first = fields[0].first, first != "#", first != "@",
                   fields[2] == wanted else { continue }
             known = true
@@ -71,6 +86,6 @@ public struct KnownHosts: Sendable {
                 if !names.contains(name) { names.append(name) }
             }
         }
-        return (known, names)
+        return (known, names, false)
     }
 }

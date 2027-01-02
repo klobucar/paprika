@@ -31,7 +31,10 @@ public enum KeyManagerError: Error, CustomStringConvertible {
 }
 
 open class KeyManager {
-    func sessionPolicy(_ fingerprint: String) -> SessionPolicy? { SessionPolicy.read(fingerprint) }
+    func sessionPolicy(_ fingerprint: String) -> SessionPolicy? {
+        guard CodeSignatureCheck.permitsSigningSessions else { return nil }
+        return SessionPolicyStore.keychain.read(fingerprint)
+    }
 
     public static let tagPrefix = "com.paprika.keys."
 
@@ -138,7 +141,7 @@ open class KeyManager {
         // grant for the key ends on the agent's next check.
         if let key = try getKey(name: name), let point = getPublicKeyData(key: key),
            let blob = SSHKeyFormat.ecdsaPublicKeyBlob(point: point) {
-            try SessionPolicy.write(nil, for: SSHKeyFormat.fingerprint(blob: blob))
+            try SessionPolicyStore.keychain.update(SSHKeyFormat.fingerprint(blob: blob), git: .off, ssh: .off)
         }
         let tag = (Self.tagPrefix + name).data(using: .utf8)!
         let query: [String: Any] = [
@@ -257,27 +260,13 @@ open class KeyManager {
     /// Only a matching, explicitly authorized session may reuse a context.
     open func sign(data: Data, keyName: String, reason: String = "Paprika: authorize SSH signing",
                    context: LAContext? = nil, expectedEnclaveKey: Data? = nil) throws -> Data {
-        let tag = (Self.tagPrefix + keyName).data(using: .utf8)!
         // No context from the caller means a fresh one: no cached
         // authentication carries over, so the Secure Enclave demands
         // Touch ID every time.
         let context = context ?? LAContext()
         context.localizedReason = reason
 
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: tag,
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecReturnRef as String: true,
-            kSecUseAuthenticationContext as String: context
-        ]
-
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess else {
-            throw KeyManagerError.signingFailed("Could not retrieve key '\(keyName)' for signing (OSStatus \(status))")
-        }
-        let key = item as! SecKey
+        let key = try signingKey(name: keyName, context: context)
 
         // A name can be deleted and reused while an approval is open.
         if let expectedEnclaveKey {
@@ -312,6 +301,25 @@ open class KeyManager {
         return signature as Data
     }
     
+    /// Resolve the actual signing key with the supplied authentication.
+    func signingKey(name keyName: String, context: LAContext) throws -> SecKey {
+        let tag = (Self.tagPrefix + keyName).data(using: .utf8)!
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: tag,
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecReturnRef as String: true,
+            kSecUseAuthenticationContext as String: context
+        ]
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess else {
+            throw KeyManagerError.signingFailed("Could not retrieve key '\(keyName)' for signing (OSStatus \(status))")
+        }
+        return item as! SecKey
+    }
+
     open func getPublicKeyData(key: SecKey) -> Data? {
         guard let publicKey = SecKeyCopyPublicKey(key) else { return nil }
         var error: Unmanaged<CFError>?

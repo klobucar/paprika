@@ -40,7 +40,8 @@ final class RecordingKeyManager: MockKeyManager {
     override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil,
                        expectedEnclaveKey: Data? = nil) throws -> Data {
         lock.withLock { signed.append((reason, context)) }
-        return try super.sign(data: data, keyName: keyName, reason: reason, context: context)
+        return try super.sign(data: data, keyName: keyName, reason: reason, context: context,
+                              expectedEnclaveKey: expectedEnclaveKey)
     }
 }
 
@@ -283,6 +284,137 @@ extension SignApprovalTests {
         XCTAssertEqual(approver.requests.first?.session?.choices, [.init(minutes: 5, signatures: 3)])
     }
 
+    func testChangingTheKeyDuringApprovalRefusesTheSignature() throws {
+        final class ReplacedKeyManager: MockKeyManager {
+            var replacement: SecKey?
+            override func signingKey(name: String, context: LAContext) throws -> SecKey {
+                try XCTUnwrap(replacement)
+            }
+        }
+        let manager = ReplacedKeyManager()
+        manager.policy = gitPolicy(5, 2)
+        let approver = ScriptedApprover { _ in
+            manager.replacement = try MockKeyManager().getKey(name: "test-key")
+        }
+        approver.choice = manager.policy?.git?.allowance
+        let log = scratchAuditLog()
+        let path = try startServer(manager, approver: approver, auditLog: log)
+        let request = try signRequest(for: manager, data: sshsig("git"))
+        offMain {
+            let client = try RawAgentClient(path: path)
+            client.send(agentFrame(request))
+            XCTAssertEqual(client.readFrame(), Data([5]))
+        }
+        XCTAssertNotNil(approver.requests.first?.session)
+        XCTAssertTrue(log.readAll().isEmpty)
+    }
+
+    func testFailedReuseEndsSessionWithoutReportingSuccess() throws {
+        final class RejectReuse: MockKeyManager {
+            override func signingKey(name: String, context: LAContext) throws -> SecKey {
+                if context.interactionNotAllowed { throw KeyManagerError.signingFailed("expired") }
+                return try super.signingKey(name: name, context: context)
+            }
+        }
+        let manager = RejectReuse()
+        manager.policy = gitPolicy(5, 3)
+        let approver = ScriptedApprover()
+        approver.choice = manager.policy?.git?.allowance
+        let log = scratchAuditLog()
+        let path = "/tmp/ppk-\(UUID().uuidString.prefix(8)).sock"
+        let server = AgentServer(socketPath: path, keyManager: manager, auditLog: log, approver: approver)
+        try server.start()
+        defer { server.stop(); unlink(path) }
+        let reopened = expectation(description: "retry opens a new session")
+        reopened.expectedFulfillmentCount = 2
+        server.session.observe { event in
+            switch event {
+            case .signed: XCTFail("Failed reuse announced a signature")
+            case .opened: reopened.fulfill()
+            case .ended: break
+            }
+        }
+        let request = try signRequest(for: manager, data: sshsig("git"))
+        offMain {
+            let client = try RawAgentClient(path: path)
+            for response in [UInt8(14), 5, 14] {
+                client.send(agentFrame(request))
+                XCTAssertEqual(client.readFrame()?.first, response)
+                if response == 5 { XCTAssertNil(server.session.status) }
+            }
+        }
+        wait(for: [reopened], timeout: 3)
+        XCTAssertEqual(approver.requests.count, 2)
+        let entries = log.readAll()
+        XCTAssertEqual(entries.map(\.approval), ["touch", "touch"])
+        XCTAssertNotEqual(entries.first?.session, entries.last?.session)
+    }
+
+    func testFinalNotificationIncludesOnlySuccessfulUses() throws {
+        let policy = gitPolicy(5, 2)
+        let session = SigningSession(currentPolicy: { _ in policy })
+        let signed = expectation(description: "final snapshot")
+        session.observe { event in
+            guard case .signed(let status) = event else { return }
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertEqual(status.used, 2)
+            XCTAssertEqual(status.recent.map(\.requester), ["first", "second"])
+            signed.fulfill()
+        }
+        _ = session.open(scope: scope(policy), name: "key", allowance: .init(minutes: 5, signatures: 2),
+                         context: LAContext(), epoch: session.epoch, requester: "first")
+        let claim = try XCTUnwrap(session.claim(scope(policy), requester: "second"))
+        XCTAssertEqual(claim.used, 2)
+        XCTAssertEqual(session.status?.used, 1)
+        XCTAssertEqual(session.status?.recent.map(\.requester), ["first"])
+        session.settle(claim.id)
+        XCTAssertNil(session.status)
+        wait(for: [signed], timeout: 3)
+    }
+
+    func testRetiringPreviousGrantDoesNotCancelPendingApproval() throws {
+        let policy = gitPolicy(5, 5)
+        let first = scope(policy, fingerprint: "first")
+        let second = scope(policy, fingerprint: "second")
+        for expire in [true, false] {
+            let session = SigningSession(currentPolicy: { $0 == "first" ? nil : policy })
+            let allowance = SessionAllowance(minutes: 5, signatures: 5)
+            _ = session.open(scope: first, name: "first", allowance: allowance,
+                             context: LAContext(), epoch: session.epoch, requester: "git")
+            let pending = session.epoch
+            if expire {
+                XCTAssertNil(session.claim(first, requester: "git", now: .now + .seconds(301)))
+            } else {
+                session.revalidate()
+            }
+            XCTAssertNil(session.status)
+            XCTAssertNotNil(session.open(scope: second, name: "second", allowance: allowance,
+                                         context: LAContext(), epoch: pending, requester: "git"))
+        }
+    }
+
+    func testPolicyRevokedDuringPromptPreventsReuse() throws {
+        let manager = RecordingKeyManager()
+        manager.policy = gitPolicy(5, 2)
+        let approver = ScriptedApprover { _ in manager.policy = nil }
+        approver.choice = manager.policy?.git?.allowance
+        let log = scratchAuditLog()
+        let path = try startServer(manager, approver: approver, auditLog: log)
+        signAll([sshsig("git"), sshsig("git")], manager: manager, path: path)
+        XCTAssertEqual(approver.requests.map { $0.session != nil }, [true, false])
+        XCTAssertTrue(log.readAll().allSatisfy { $0.session == nil })
+    }
+
+    func testSystemDialogFallbackNeverOpensSession() throws {
+        let manager = RecordingKeyManager()
+        manager.policy = gitPolicy(5, 2)
+        let approver = ScriptedApprover { _ in throw SignApprovalError.unavailable("no window") }
+        let path = try startServer(manager, approver: approver)
+        signAll([sshsig("git"), sshsig("git")], manager: manager, path: path)
+        XCTAssertEqual(approver.requests.count, 2)
+        XCTAssertFalse(try XCTUnwrap(manager.contexts.first ?? nil) === XCTUnwrap(manager.contexts.last ?? nil))
+    }
+
     func testChoicesStayUnderTheKeysLimit() {
         func choices(_ minutes: Int, _ signatures: Int) -> [SessionAllowance] {
             SessionAllowance.choices(under: .init(minutes: minutes, signatures: signatures))
@@ -317,6 +449,8 @@ extension SignApprovalTests {
         XCTAssertNil(session.claim(self.scope(policy, origin: .init(pid: 43, started: 1)), requester: "git"))
         let grant = try XCTUnwrap(session.claim(scope, requester: "git"))
         XCTAssertTrue(grant.context.interactionNotAllowed)
+        XCTAssertEqual(session.status?.used, 1)
+        session.settle(grant.id)
         XCTAssertEqual(session.status?.used, 2)
         XCTAssertNil(session.claim(scope, requester: "git", now: grant.deadline))
         XCTAssertNil(session.status)
@@ -351,7 +485,8 @@ extension SignApprovalTests {
         let session = SigningSession(currentPolicy: { _ in policy })
         _ = session.open(scope: scope(policy), name: "work", allowance: .init(minutes: 5, signatures: 5),
                          context: LAContext(), epoch: session.epoch, requester: "Codex → git")
-        _ = session.claim(scope(policy), requester: "Terminal → git")
+        let active = try XCTUnwrap(session.claim(scope(policy), requester: "Terminal → git"))
+        session.settle(active.id)
         let status = try XCTUnwrap(session.status)
         XCTAssertEqual(status.kind, .git)
         XCTAssertEqual(status.keyName, "work")

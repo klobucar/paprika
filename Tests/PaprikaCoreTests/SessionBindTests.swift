@@ -314,6 +314,25 @@ final class KnownHostsTests: XCTestCase {
         XCTAssertEqual(found.names, ["git?hub.com"])
     }
 
+    func testRevocationOverridesOrdinaryEntriesAcrossFilesAndAliases() throws {
+        let dir = try scratchDirectory()
+        let first = dir.appendingPathComponent("user")
+        let second = dir.appendingPathComponent("system")
+        let allow = "example ssh-ed25519 \(encoded)\n"
+        let revoke = "@revoked * ssh-ed25519 \(encoded) retired\n"
+        for text in [allow + revoke, revoke + allow] {
+            XCTAssertFalse(KnownHosts.names(for: key, in: text).known)
+        }
+        try allow.write(to: first, atomically: true, encoding: .utf8)
+        try revoke.write(to: second, atomically: true, encoding: .utf8)
+        for files in [[first, second], [second, first]] {
+            XCTAssertFalse(KnownHosts(files: files).host(for: key).known)
+        }
+        // Even the unscanned tail of a file could contain a revocation.
+        try Data(repeating: 32, count: KnownHosts.maxFileLength + 1).write(to: second)
+        XCTAssertFalse(KnownHosts(files: [first, second]).host(for: key).known)
+    }
+
     func testFilesAreMergedAndMissingOnesSkipped() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ppk-kh-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -387,6 +406,42 @@ final class SignDestinationTests: XCTestCase {
         XCTAssertEqual([user, host], ["root", "server"])
     }
 
+    func testSSHSessionUsesWireUsernameAndExcludesForwardedAndRevokedHosts() throws {
+        let manager = RecordingKeyManager()
+        let limit = SessionAllowance(minutes: 5, signatures: 5)
+        manager.policy = SessionPolicy(ssh: .init(limit))
+        let key = try XCTUnwrap(manager.publicKeyBlob(name: "test-key"))
+        let approver = ScriptedApprover()
+        approver.choice = limit
+        let host = TestHost.ed25519(), revoked = TestHost.ed25519(), hop = TestHost.ed25519()
+        let known = line("example", host) + line("old", revoked) + line("@revoked *", revoked)
+        let log = scratchAuditLog()
+        let path = try startServer(manager, approver: approver, knownHosts: known, auditLog: log)
+        offMain {
+            func login(_ server: TestHost, _ user: String, forwarded: Bool = false) throws {
+                let client = try RawAgentClient(path: path)
+                if forwarded {
+                    client.send(agentFrame(try hop.bind(Data("hop".utf8), forwarding: true)))
+                    XCTAssertEqual(client.readFrame(), Data([6]))
+                }
+                let id = Data(UUID().uuidString.utf8)
+                client.send(agentFrame(try server.bind(id)))
+                XCTAssertEqual(client.readFrame(), Data([6]))
+                let login = loginPayload(user: user, sessionID: id, hostKey: server.blob, userKey: key)
+                client.send(agentFrame(try signRequest(for: manager, data: login)))
+                XCTAssertEqual(client.readFrame()?.first, 14)
+            }
+            try login(host, "caf\u{e9}")
+            try login(host, "caf\u{e9}", forwarded: true)
+            try login(revoked, "caf\u{e9}")
+            try login(host, "caf\u{e9}")
+            try login(host, "cafe\u{301}")
+            try login(host, "cafe\u{301}")
+        }
+        XCTAssertEqual(approver.requests.map { $0.session != nil }, [true, false, false, true])
+        XCTAssertEqual(log.readAll().map(\.approval), ["touch", "touch", "touch", "session", "touch", "session"])
+    }
+
     func testConnectionWithARefusedBindingNeverUsesASession() throws {
         let manager = RecordingKeyManager()
         manager.policy = gitPolicy(15, 15)
@@ -412,11 +467,16 @@ final class SignDestinationTests: XCTestCase {
             XCTAssertEqual(maybeForwarded.readFrame(), Data([5]))
             maybeForwarded.send(agentFrame(request))
             XCTAssertEqual(maybeForwarded.readFrame()?.first, 14)
+            let forwarded = try RawAgentClient(path: path)
+            forwarded.send(agentFrame(try TestHost.ed25519().bind(id, forwarding: true)))
+            XCTAssertEqual(forwarded.readFrame(), Data([6]))
+            forwarded.send(agentFrame(request))
+            XCTAssertEqual(forwarded.readFrame()?.first, 14)
             local.send(agentFrame(request))
             XCTAssertEqual(local.readFrame()?.first, 14)   // still covered
         }
-        XCTAssertEqual(approver.requests.map { $0.session != nil }, [true, false],
-                       "the refused connection asks, without a session on offer")
+        XCTAssertEqual(approver.requests.map { $0.session != nil }, [true, false, false],
+                       "both refused and forwarded connections ask without a session on offer")
     }
 
     func testLoginNamesItsHost() throws {

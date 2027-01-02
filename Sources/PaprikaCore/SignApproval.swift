@@ -13,7 +13,7 @@ public struct SignDestination: Equatable, Sendable {
         /// What known_hosts calls the server, already prompt-safe. Empty
         /// if its key isn't there, or is there under hashed names only.
         public let names: [String]
-        /// Whether known_hosts has the key at all.
+        /// Listed, with no matching revocation or incomplete file scan.
         public let known: Bool
         /// The host key's "SHA256:…" fingerprint.
         public let fingerprint: String
