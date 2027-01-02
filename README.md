@@ -133,7 +133,7 @@ If the enclave rejects a reused approval, that request fails and the session end
 
 ## Status and logs
 
-Paprika stays in the menu bar while the agent runs. Its menu lists your keys, with each one's fingerprint, **Copy Public Key** and its timed-approval limits, and your last five signatures from the audit log, marking those made without a prompt. Allowing timed approvals from the menu takes Touch ID, as it does with `paprika session`. Create and delete keys with the command line. **Settings** can hide recent signatures, and `paprika serve --hide-when-idle` shows the icon only during a session.
+Paprika stays in the menu bar while the agent runs. Its menu lists your keys, with each one's fingerprint, **Copy Public Key** and its timed-approval limits, and your last five signatures from the audit log, marking those made without a prompt. Allowing timed approvals from the menu takes Touch ID, as it does with `paprika session`. Create and delete keys with the command line. **Settings** can hide recent signatures, and `paprika install --hide-when-idle` sets up the agent to show its icon only during a session.
 
 `paprika status` shows the signing identity, launchd entry, socket, and key count. Use `paprika status --keys` for key names and fingerprints or `paprika status --audit --tail 10` for recent signing activity. Audit entries can include usernames, hostnames, and signing times.
 

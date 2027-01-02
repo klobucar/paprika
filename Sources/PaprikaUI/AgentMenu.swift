@@ -40,11 +40,10 @@ struct MenuSignature: Equatable, Sendable {
         return entries.map { entry in
             let time = iso.date(from: entry.ts).map(clock.string(from:)) ?? "Unknown time"
             let context = entry.context.terminalSafe
-            let reason = context.hasPrefix("Paprika: ") ? String(context.dropFirst(9)) : context
-            let action = reason.components(separatedBy: ", from ").first ?? reason
-            let kind = action == "sign git commit or tag" ? "Git signing"
-                : action.replacingOccurrences(of: "SSH auth as ", with: "SSH login as ")
-                    .replacingOccurrences(of: " (ssh-connection)", with: "")
+            // Shown as recorded. Part of it is the client's, so nothing is
+            // read back out of it: an older entry shows its whole context.
+            let kind = (entry.action ?? (context.hasPrefix("Paprika: ") ? String(context.dropFirst(9)) : context))
+                .terminalSafe
             let key = entry.key.terminalSafe
             // What signed without asking is what most needs noticing.
             let unprompted = entry.approval == "session" ? "  ·  no prompt" : ""
@@ -155,6 +154,7 @@ final class AgentMenu: NSObject, NSMenuDelegate {
     @objc private func toggleHistory(_ sender: NSMenuItem) {
         defaults.set(showHistory, forKey: Self.hideHistory)
         sender.state = showHistory ? .on : .off
+        historyLoaded = false
         displayHistory(nil)
         refreshHistory()
     }
@@ -238,19 +238,35 @@ final class AgentMenu: NSObject, NSMenuDelegate {
             DispatchQueue.main.async { [weak self] in
                 self?.editing = false
                 self?.refreshKeys()
-                if case .failure(let error) = result {
-                    NSAlert(error: error).runModal()
+                // Cancelling Touch ID needs no alert. Anything else is shown
+                // after this block returns, so the alert doesn't hold up the
+                // main queue, where sign requests and signals are handled.
+                if case .failure(let error) = result, !(error is SignApprovalError) {
+                    RunLoop.main.perform(inModes: [.common]) {
+                        Self.alert("Couldn't change timed approvals", String(describing: error))
+                    }
                 }
             }
         }
     }
 
-    @objc private func quitAgent() {
+    /// An accessory app's alert opens behind the frontmost app, without
+    /// focus, unless Paprika comes forward first.
+    @discardableResult
+    private static func alert(_ message: String, _ detail: String,
+                              buttons: [String] = []) -> NSApplication.ModalResponse {
         let alert = NSAlert()
-        alert.messageText = "Quit Paprika?"
-        alert.informativeText = "This ends any active session and stops the SSH agent until you start it again."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Quit Paprika")
-        if alert.runModal() == .alertSecondButtonReturn { quit?() }
+        alert.messageText = message
+        alert.informativeText = detail
+        for title in buttons { alert.addButton(withTitle: title) }
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal()
+    }
+
+    @objc private func quitAgent() {
+        let answer = Self.alert("Quit Paprika?",
+                                "This ends any active session and stops the SSH agent until you start it again.",
+                                buttons: ["Cancel", "Quit Paprika"])
+        if answer == .alertSecondButtonReturn { quit?() }
     }
 }

@@ -230,7 +230,7 @@ final class AuditLogTests: XCTestCase {
         let tail = String(repeating: "a", count: 128) + " session signature 2 of 2"
         let entry = AuditLog.Entry(ts: "time\r", key: "key\u{1B}", data_sha256: "hash",
                                    context: "context\u{9B}\u{2028}\u{202E}" + tail, approval: "session\n",
-                                   session: id, prev_sha256: "prev")
+                                   session: id, action: nil, prev_sha256: "prev")
         let bytes = try JSONEncoder().encode(entry)
         try bytes.write(to: path)
         let stored = try XCTUnwrap(log.readAll().first)

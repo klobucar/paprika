@@ -49,6 +49,9 @@ public final class AuditLog {
         public let context: String
         public let approval: String?
         public let session: UUID?
+        /// What was signed, as the approval window worded it. Shown as is,
+        /// so nothing has to be read back out of `context`. Nil in older entries.
+        public let action: String?
         public let prev_sha256: String
 
         /// JSON decoding restores control characters. Sanitize the complete
@@ -88,7 +91,7 @@ public final class AuditLog {
     /// queue so multiple concurrent callers produce a well-ordered log
     /// with no interleaved writes or missed back-link hashes.
     public func record(keyName: String, data: Data, context: String,
-                       approval: String? = nil, session: UUID? = nil) {
+                       approval: String? = nil, session: UUID? = nil, action: String? = nil) {
         queue.sync { [self] in
             // Ensure file exists with owner-only permissions
             if !FileManager.default.fileExists(atPath: path.path) {
@@ -104,6 +107,7 @@ public final class AuditLog {
                 data_sha256: AuditLog.hex(SHA256.hash(data: data)),
                 context: context,
                 approval: approval, session: session,
+                action: action,
                 prev_sha256: lastLineHash()
             )
 

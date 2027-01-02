@@ -682,7 +682,8 @@ public class AgentServer {
             }
         }
         auditLog.record(keyName: keyName, data: dataToSign, context: context,
-                        approval: active == nil ? "touch" : "session", session: sessionID)
+                        approval: active == nil ? "touch" : "session", session: sessionID,
+                        action: purpose.action(to: destination?.host))
 
         var responseWriter = SSHWriter()
         responseWriter.write(UInt8(14)) // SSH2_AGENT_SIGN_RESPONSE

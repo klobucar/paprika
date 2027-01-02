@@ -380,6 +380,9 @@ struct Install: ParsableCommand {
             """
     )
 
+    @Flag(help: "Have the agent show its menu bar icon only during a signing session")
+    var hideWhenIdle = false
+
     func run() throws {
         let label = LaunchAgent.label
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -410,7 +413,7 @@ struct Install: ParsableCommand {
                 """)
         }
 
-        try LaunchAgent.plist(executablePath: executablePath).write(to: plistCacheURL, options: .atomic)
+        try LaunchAgent.plist(executablePath: executablePath, hideWhenIdle: hideWhenIdle).write(to: plistCacheURL, options: .atomic)
         print("Installed launchd agent to \(plistCacheURL.path)")
         print("Executable path: \(executablePath)")
         print("")
