@@ -117,28 +117,30 @@ struct ApprovalView: View {
         }
     }
 
+    /// The headline says what is asked. The key has its own row below,
+    /// where a long name is cut in the middle rather than wrapped.
     private var summary: some View {
-        VStack(spacing: 6) {
-            headline
-                .font(.title3)
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
-            Text(verbatim: request.action)
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-        }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
+        headline
+            .font(.title3)
+            .multilineTextAlignment(.center)
+            .lineLimit(3)
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .combine)
     }
 
     private var headline: Text {
-        let key = Text(verbatim: request.keyName).fontWeight(.semibold)
         guard let name = request.requester?.displayName else {
-            return Text(verbatim: "Sign with ") + key + Text(verbatim: "?")
+            return Text(verbatim: request.action + "?")
         }
-        return Text(verbatim: name).fontWeight(.semibold) + Text(verbatim: " wants to sign with ") + key
+        return Text(verbatim: name).fontWeight(.semibold) + Text(verbatim: " " + Self.wants(request.action))
+    }
+
+    /// "Sign a file" reads as "wants to sign a file", and "SSH login to
+    /// … as git" as "wants an SSH login to … as git".
+    static func wants(_ action: String) -> String {
+        if action.hasPrefix("Sign ") { return "wants to s" + action.dropFirst() }
+        if action.hasPrefix("SSH ") { return "wants an " + action }
+        return "wants to: " + action
     }
 
     // MARK: Details
@@ -312,30 +314,39 @@ struct ApprovalView: View {
 
     // MARK: Timed approval
 
-    /// "Allow once" stays selected until the user picks otherwise, and
-    /// the disclosure is always shown: who asked is context, and the
-    /// window never suggests the session is theirs alone.
+    /// A checkbox, off until the user selects it: a session is an extra on
+    /// this approval, not a second way to answer. The disclosure is
+    /// always shown: who asked is context, and the window never suggests
+    /// the session is theirs alone.
     private func sessionChoice(_ offer: SessionOffer) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                Picker("Approval", selection: $selection.timed) {
-                    Text("Allow once").tag(false)
-                    Text(offer.choices.count == 1 ? Self.describe(offer.choices[0]) : "Allow a session").tag(true)
-                }
-                .pickerStyle(.radioGroup)
-                .labelsHidden()
-                if offer.choices.count > 1 {
-                    Picker("Session", selection: $selection.choice) {
+            Group {
+                if offer.choices.count == 1 {
+                    Toggle(Self.describe(offer.choices[0]), isOn: $selection.timed)
+                } else {
+                    // Picking a size selects the box: that's what it's for.
+                    let choice = Binding(get: { selection.choice },
+                                         set: { selection.choice = $0; selection.timed = true })
+                    let menu = Picker("Signatures", selection: choice) {
                         ForEach(offer.choices.indices, id: \.self) { index in
-                            Text(Self.describe(offer.choices[index])).tag(index)
+                            Text(Self.describe(offer.choices[index], short: true)).tag(index)
                         }
                     }
                     .labelsHidden()
                     .fixedSize()
-                    .disabled(!selection.timed)
-                    .padding(.leading, 20)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            Toggle("Don't ask again for the next", isOn: $selection.timed)
+                            menu
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Toggle("Don't ask again for the next", isOn: $selection.timed)
+                            menu.padding(.leading, 20)
+                        }
+                    }
                 }
             }
+            .toggleStyle(.checkbox)
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.quaternary))
@@ -354,23 +365,32 @@ struct ApprovalView: View {
         .onChange(of: selection) { _, value in selectSession(value.allowance(in: offer)) }
     }
 
-    static func describe(_ allowance: SessionAllowance) -> String {
-        "Allow up to \(allowance.signatures) signatures within \(allowance.minutes) minutes"
+    /// Counts the signatures that won't ask: the one being approved is
+    /// asked for now, so a limit of 5 leaves 4.
+    static func describe(_ allowance: SessionAllowance, short: Bool = false) -> String {
+        let more = allowance.signatures - 1
+        let signatures = more == 1 ? "signature" : "\(more) signatures"
+        let minutes = "\(allowance.minutes) min"
+        return short ? "\(more == 1 ? "1 signature" : signatures) · \(minutes)"
+                     : "Don't ask again for the next \(signatures) (\(minutes))"
     }
 
     /// Host and user come from the request, so they're drawn verbatim.
+    /// Until the box is selected it says what ticking it would allow.
     private func disclosure(_ kind: SessionKind) -> Text {
+        let who = selection.timed ? "Any process running as you can "
+                                  : "If you select this, any process running as you could "
         switch kind {
         case .git:
-            return Text(verbatim: "Any process running as you could sign Git data in ")
+            return Text(verbatim: who + "sign Git data in ")
                 + Text(verbatim: "every repository").bold()
-                + Text(verbatim: " during this session, not only the one asking. Paprika can't tell which repository a signature is for.")
+                + Text(verbatim: " until the session ends, not only the one asking. Paprika can't tell which repository a signature is for.")
         case .ssh(let user, let host, _):
-            return Text(verbatim: "Any process running as you could log in as ")
+            return Text(verbatim: who + "log in as ")
                 + Text(verbatim: user).bold()
                 + Text(verbatim: " to ")
                 + Text(verbatim: host).bold()
-                + Text(verbatim: " during this session. Connections opened during it stay open after it ends.")
+                + Text(verbatim: " until the session ends. Connections opened meanwhile stay open after it ends.")
         }
     }
 

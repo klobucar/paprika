@@ -117,7 +117,7 @@ paprika session github --git 30m --limit 50   # a longer ceiling
 paprika session github --ssh off              # SSH logins always ask
 ```
 
-Durations are 1–30 minutes and limits 2–100 signatures, counting the one you approve. The values are ceilings. The approval window offers up to 5 signatures within 5 minutes, then 15 within 15, then the key's own limit, each cut down to fit the limit. **Allow once** stays selected until you pick otherwise.
+Durations are 1–30 minutes and limits 2–100 signatures, counting the one you approve. The values are ceilings. The approval window has a **Don't ask again** checkbox, off until you select it. It counts the signatures that won't ask, so a limit of 5 reads as the next 4. Its menu offers 5 signatures within 5 minutes, then 15 within 15, then the key's own limit, each cut down to fit.
 
 **While a session is open, any process running as you could use it.** The window shows which program asked, but the session isn't limited to that program, and the window says so. A Git session covers every repository: SSHSIG gives Paprika only a namespace and a digest, so it can't tell which repository or commit a signature is for. Only the `git` namespace can be covered; other namespaces always ask. An SSH session covers logins as one account to one host, identified by a host key listed in `known_hosts` and a verified connection binding. Paprika signs before the server runs anything, so it can't tell a fetch from a push. A connection that's already open stays open after its session ends.
 

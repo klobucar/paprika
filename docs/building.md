@@ -40,4 +40,4 @@ With the signed build running as your agent, run the following from the reposito
 bash Tests/Integration/signing-sessions.sh /path/to/Paprika.app/Contents/MacOS/paprika
 ```
 
-Approve the settings change with Touch ID. Check that **Allow once** is selected initially, then choose the two-signature session and approve. The second signature should complete without another prompt. Check that the menu flashes **Signed · 2/2** and disappears. The test verifies both signatures, their shared audit ID, and concurrent changes to the saved policy.
+Approve the settings change with Touch ID. Check that the **Don't ask again for the next signature** checkbox is off initially, then select it and approve. The second signature should complete without another prompt. Check that the menu flashes **Signed · 2/2** and disappears. The test verifies both signatures, their shared audit ID, and concurrent changes to the saved policy.
