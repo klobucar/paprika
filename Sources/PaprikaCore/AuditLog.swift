@@ -50,6 +50,13 @@ public final class AuditLog {
         public let approval: String?
         public let session: UUID?
         public let prev_sha256: String
+
+        /// JSON decoding restores control characters. Sanitize the complete
+        /// line, including legacy fields, without truncating the session scope.
+        package var terminalLine: String {
+            let marker = session.map { "[\(approval ?? "touch") \($0)] " } ?? ""
+            return "  \(ts)  \(key)  \(marker)\(context)".terminalSafe
+        }
     }
 
     private static let logger = Logger(subsystem: "com.paprika.agent", category: "audit")

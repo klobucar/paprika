@@ -13,16 +13,22 @@ public struct SignDestination: Equatable, Sendable {
         /// What known_hosts calls the server, already prompt-safe. Empty
         /// if its key isn't there, or is there under hashed names only.
         public let names: [String]
-        /// Listed, with no matching revocation or incomplete file scan.
+        /// A matching ordinary entry, including one with a hashed name.
         public let known: Bool
+        public let revoked: Bool
+        public let lookupIncomplete: Bool
+        var allowsSession: Bool { known && !revoked && !lookupIncomplete }
         /// The host key's "SHA256:…" fingerprint.
         public let fingerprint: String
         /// "Ed25519".
         public let keyType: String
 
-        public init(names: [String], known: Bool, fingerprint: String, keyType: String) {
+        public init(names: [String], known: Bool, fingerprint: String, keyType: String,
+                    revoked: Bool = false, lookupIncomplete: Bool = false) {
             self.names = names
             self.known = known
+            self.revoked = revoked
+            self.lookupIncomplete = lookupIncomplete
             self.fingerprint = fingerprint
             self.keyType = keyType
         }

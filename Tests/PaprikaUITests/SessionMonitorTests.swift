@@ -24,6 +24,25 @@ final class SessionMonitorTests: XCTestCase {
         XCTAssertNil(ApprovalView.Selection().allowance(in: offer))
     }
 
+    @MainActor
+    func testHostDetailsDistinguishRevokedAndIncompleteLookups() {
+        func detail(known: Bool, revoked: Bool = false, incomplete: Bool = false) -> String {
+            ApprovalView.describe(SignDestination.Host(names: [], known: known, fingerprint: "id",
+                                                        keyType: "Ed25519", revoked: revoked,
+                                                        lookupIncomplete: incomplete))
+        }
+        XCTAssertTrue(detail(known: false).contains("Not in known_hosts"))
+        for known in [true, false] {
+            let revoked = detail(known: known, revoked: true)
+            XCTAssertTrue(revoked.contains("revoked"))
+            XCTAssertFalse(revoked.contains("Not in known_hosts"))
+            let incomplete = detail(known: known, incomplete: true)
+            XCTAssertTrue(incomplete.contains("Could not read all"))
+            XCTAssertEqual(incomplete.contains("hashed name"), known)
+            XCTAssertFalse(incomplete.contains("Not in known_hosts"))
+        }
+    }
+
     private func open(_ session: SigningSession) {
         let scope = SigningSession.Scope(fingerprint: "id", target: .git, limit: .init(limit),
                                          origin: .init(pid: 42, started: 1))

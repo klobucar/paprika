@@ -209,11 +209,19 @@ struct ApprovalView: View {
     }
 
     /// Every name known_hosts has for a server, and its key.
-    private static func describe(_ host: SignDestination.Host) -> String {
-        let names = host.names.isEmpty
-            ? (host.known ? "In known_hosts under a hashed name" : "Not in known_hosts")
-            : host.names.joined(separator: ", ")
-        return "\(names)\n\(host.keyType) host key \(host.fingerprint)"
+    static func describe(_ host: SignDestination.Host) -> String {
+        var lines: [String] = []
+        if host.revoked { lines.append("Host key revoked in known_hosts") }
+        if !host.names.isEmpty {
+            lines.append(host.names.joined(separator: ", "))
+        } else if host.known {
+            lines.append("In known_hosts under a hashed name")
+        } else if !host.revoked && !host.lookupIncomplete {
+            lines.append("Not in known_hosts")
+        }
+        if host.lookupIncomplete { lines.append("Could not read all known_hosts entries") }
+        lines.append("\(host.keyType) host key \(host.fingerprint)")
+        return lines.joined(separator: "\n")
     }
 
     /// What ran, outermost first, down to the program that connected.

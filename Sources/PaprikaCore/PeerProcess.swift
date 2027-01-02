@@ -124,6 +124,11 @@ enum PeerProcess {
         }
         let id: ID
         let process: Process
+
+        /// Keep the entire path for the audit trail, including long app paths.
+        var auditDescription: String {
+            "\(PeerProcess.originName(process)) (\(process.path.terminalSafe), pid \(id.pid))"
+        }
     }
 
     /// The origin of the process `pid` that started at `started`, or nil

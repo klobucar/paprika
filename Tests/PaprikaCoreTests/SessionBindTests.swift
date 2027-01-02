@@ -321,16 +321,45 @@ final class KnownHostsTests: XCTestCase {
         let allow = "example ssh-ed25519 \(encoded)\n"
         let revoke = "@revoked * ssh-ed25519 \(encoded) retired\n"
         for text in [allow + revoke, revoke + allow] {
-            XCTAssertFalse(KnownHosts.names(for: key, in: text).known)
+            let found = KnownHosts.names(for: key, in: text)
+            XCTAssertTrue(found.known)
+            XCTAssertTrue(found.revoked)
+            XCTAssertEqual(found.names, ["example"])
         }
         try allow.write(to: first, atomically: true, encoding: .utf8)
         try revoke.write(to: second, atomically: true, encoding: .utf8)
         for files in [[first, second], [second, first]] {
-            XCTAssertFalse(KnownHosts(files: files).host(for: key).known)
+            let host = KnownHosts(files: files).host(for: key)
+            XCTAssertTrue(host.known)
+            XCTAssertTrue(host.revoked)
+            XCTAssertFalse(host.allowsSession)
+            XCTAssertTrue(SignPurpose(dataToSign: loginPayload(user: "git")).action(to: host).contains("revoked"))
         }
         // Even the unscanned tail of a file could contain a revocation.
         try Data(repeating: 32, count: KnownHosts.maxFileLength + 1).write(to: second)
-        XCTAssertFalse(KnownHosts(files: [first, second]).host(for: key).known)
+        let host = KnownHosts(files: [first, second]).host(for: key)
+        XCTAssertTrue(host.known)
+        XCTAssertTrue(host.lookupIncomplete)
+        XCTAssertFalse(host.allowsSession)
+    }
+
+    func testIncompleteLookupNeverClaimsAnUnlistedHost() throws {
+        let dir = try scratchDirectory()
+        let file = dir.appendingPathComponent("known_hosts")
+        try "|1|c2FsdA==|aGFzaA== ssh-ed25519 \(encoded)\n".write(to: file, atomically: true, encoding: .utf8)
+        // A directory in place of a file makes reading fail even as root.
+        let hosts = KnownHosts(files: [file, dir])
+        let purpose = SignPurpose(dataToSign: loginPayload(user: "git"))
+        let listed = hosts.host(for: key)
+        XCTAssertTrue(listed.known)
+        XCTAssertTrue(listed.lookupIncomplete)
+        XCTAssertFalse(listed.allowsSession)
+        XCTAssertTrue(purpose.action(to: listed).contains("hashed name"))
+        let other = hosts.host(for: Data("another".utf8))
+        XCTAssertFalse(other.known)
+        XCTAssertTrue(other.lookupIncomplete)
+        XCTAssertFalse(other.allowsSession)
+        XCTAssertTrue(purpose.action(to: other).contains("incomplete"))
     }
 
     func testFilesAreMergedAndMissingOnesSkipped() throws {

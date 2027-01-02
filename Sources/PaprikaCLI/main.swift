@@ -144,7 +144,8 @@ struct Session: ParsableCommand {
         func show(_ allowance: SessionAllowance?) -> String {
             allowance.map { "up to \($0.signatures) signatures within \($0.minutes) min" } ?? "off"
         }
-        print("Timed approvals for '\(name)':")
+        if let note = CodeSignatureCheck.sessionSettingsNote { print(note) }
+        print("Timed approvals for '\(name.terminalSafe)':")
         print("  Git signing  \(show(limits.git))")
         print("  SSH logins   \(show(limits.ssh))")
     }
@@ -443,9 +444,9 @@ struct Status: ParsableCommand {
 
         // --- binary identity ---
         print("=== binary ===")
-        print("  version:        \(BuildVersion.current)")
+        print("  version:        \(BuildVersion.current.terminalSafe)")
         if let team = try? CodeSignatureCheck.requireTeamIdentifier() {
-            print("  code signature: valid, team \(team)")
+            print("  code signature: valid, team \(team.terminalSafe)")
         } else {
             print("  code signature: ad-hoc or invalid (SE access will fail)")
         }
@@ -461,7 +462,7 @@ struct Status: ParsableCommand {
                 print("  state:        loaded")
             } else {
                 print("  state:        plist present but not loaded")
-                print("  load with:    launchctl bootstrap gui/$UID \(plistPath.path)")
+                print("  load with:    launchctl bootstrap gui/$UID \(plistPath.path.terminalSafe)")
             }
         } else {
             print("  plist:        not installed")
@@ -497,7 +498,7 @@ struct Status: ParsableCommand {
                 if let blob = try? keyManager.publicKeyBlob(name: name),
                    let pub = SSHKeyFormat.publicKeyLine(blob: blob) {
                     let software = (try? keyManager.isPostQuantum(name: name)) == true
-                    print("  \(name)\(software ? "  (software post-quantum key, enclave-wrapped)" : "")")
+                    print("  \(name.terminalSafe)\(software ? "  (software post-quantum key, enclave-wrapped)" : "")")
                     print("    \(SSHKeyFormat.fingerprint(blob: blob))")
                     print("    \(pub.prefix(70))...")
                     if pub.hasPrefix(ECCurve.p384.sshKeyType + " "), p384Missing {
@@ -505,7 +506,7 @@ struct Status: ParsableCommand {
                         print("    key can't sign. Create a new key and register its public key.")
                     }
                 } else {
-                    print("  \(name)  (inaccessible)")
+                    print("  \(name.terminalSafe)  (inaccessible)")
                 }
             }
         }
@@ -540,12 +541,11 @@ struct Status: ParsableCommand {
         } else {
             let recent = Array(entries.suffix(tail))
             for entry in recent {
-                let marker = entry.session.map { "[\(entry.approval ?? "touch") \($0)] " } ?? ""
-                print("  \(entry.ts)  \(entry.key)  \(marker)\(entry.context)")
+                print(entry.terminalLine)
             }
             print("")
             print("  showing last \(recent.count) of \(entries.count) entries")
-            print("  log file: \(auditPath.path)")
+            print("  log file: \(auditPath.path.terminalSafe)")
         }
     }
 
@@ -583,7 +583,7 @@ struct Status: ParsableCommand {
         guard process.terminationStatus == 0 else { return nil }
         let value = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (value?.isEmpty ?? true) ? nil : value
+        return (value?.isEmpty ?? true) ? nil : value?.terminalSafe
     }
 }
 

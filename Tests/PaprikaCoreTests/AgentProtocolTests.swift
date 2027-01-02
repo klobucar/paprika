@@ -216,6 +216,35 @@ final class AgentProtocolTests: XCTestCase {
 }
 
 final class AuditLogTests: XCTestCase {
+    func testSessionOriginKeepsTheFullPathOnOneLine() {
+        let parent = "/Users/" + String(repeating: "a", count: 90)
+        let origin = PeerProcess.Origin(id: .init(pid: 123, started: 1),
+                                        process: .init(name: "git", path: parent + "/x\u{1B}\n/git"))
+        XCTAssertEqual(origin.auditDescription, "git (\(parent)/x??/git, pid 123)")
+    }
+
+    func testTerminalAuditProtectsAllFieldsWithoutChangingJSON() throws {
+        let path = try scratchDirectory().appendingPathComponent("signatures.log")
+        let log = AuditLog(path: path)
+        let id = UUID()
+        let tail = String(repeating: "a", count: 128) + " session signature 2 of 2"
+        let entry = AuditLog.Entry(ts: "time\r", key: "key\u{1B}", data_sha256: "hash",
+                                   context: "context\u{9B}\u{2028}\u{202E}" + tail, approval: "session\n",
+                                   session: id, prev_sha256: "prev")
+        let bytes = try JSONEncoder().encode(entry)
+        try bytes.write(to: path)
+        let stored = try XCTUnwrap(log.readAll().first)
+        XCTAssertEqual(stored.terminalLine, "  time?  key?  [session? \(id)] context???\(tail)")
+        XCTAssertEqual(stored.context, entry.context)
+        XCTAssertEqual(try Data(contentsOf: path), bytes)
+    }
+
+    func testTerminalAuditHandlesEntriesBeforeSessions() throws {
+        let json = #"{"ts":"then","key":"key\tname","data_sha256":"hash","context":"old\nentry","prev_sha256":"prev"}"#
+        let entry = try JSONDecoder().decode(AuditLog.Entry.self, from: Data(json.utf8))
+        XCTAssertEqual(entry.terminalLine, "  then  key?name  old?entry")
+    }
+
     func testAppendAndChain() throws {
         let path = URL(fileURLWithPath: "/tmp/paprika-audit-\(UUID().uuidString.prefix(8)).log")
         defer { try? FileManager.default.removeItem(at: path) }

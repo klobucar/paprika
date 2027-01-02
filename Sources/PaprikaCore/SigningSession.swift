@@ -166,7 +166,7 @@ enum SigningTarget: Equatable {
     init?(data: Data, key: Data, destination: SignDestination?) {
         if let destination {
             guard destination.forwardedThrough.isEmpty, destination.isLogin,
-                  let host = destination.host, host.known,
+                  let host = destination.host, host.allowsSession,
                   let login = UserAuthRequest(dataToSign: data),
                   login.service == "ssh-connection", login.signingKey == key else { return nil }
             // SessionBindings.route already checked any embedded host key.

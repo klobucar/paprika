@@ -11,6 +11,12 @@ import os
 //   log show --predicate 'subsystem == "com.paprika.agent"' --last 1h
 private let logger = Logger(subsystem: "com.paprika.agent", category: "server")
 
+extension String {
+    /// A single terminal line, with the same character exclusions as the
+    /// approval prompt but no length limit on paths or audit details.
+    package var terminalSafe: String { AgentServer.promptSafe(self, limit: .max) }
+}
+
 public class AgentServer {
     // SSH agent protocol caps messages around 256 KB. Anything larger is
     // spec-violating and, left unbounded, lets a local client force the
@@ -672,8 +678,7 @@ public class AgentServer {
             // shows what each later signature was allowed under.
             if retained {
                 context += "; opened session: up to \(chosen.signatures) signatures within \(chosen.minutes) min"
-                    + " for \(scope.target.label), from \(PeerProcess.originName(origin.process))"
-                    + " (\(origin.process.path), pid \(origin.id.pid))"
+                    + " for \(scope.target.label), from \(origin.auditDescription)"
             }
         }
         auditLog.record(keyName: keyName, data: dataToSign, context: context,
@@ -826,8 +831,14 @@ enum SignPurpose: Equatable {
     func action(to host: SignDestination.Host?) -> String {
         guard case .login(let user, let service) = self, let host else { return plainAction }
         let extra = service == "ssh-connection" ? "" : " (\(service))"
+        if host.revoked {
+            return "SSH login as \(user)\(extra) to a host with a revoked key"
+        }
         if host.names.isEmpty {
-            return "SSH login as \(user)\(extra) to a host " + (host.known ? "with a hashed name" : "not in known_hosts")
+            let prefix = "SSH login as \(user)\(extra) to a host "
+            if host.known { return prefix + "with a hashed name" }
+            if host.lookupIncomplete { return prefix + "with an incomplete known_hosts check" }
+            return prefix + "not in known_hosts"
         }
         return "SSH login to \(host.displayName) as \(user)\(extra)"
     }

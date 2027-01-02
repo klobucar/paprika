@@ -94,6 +94,9 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertTrue(permitted([:]))
         XCTAssertTrue(permitted([flag: false]))
         XCTAssertFalse(permitted([flag: true]))
+        XCTAssertNil(CodeSignatureCheck.settingsNote(permitted: permitted([:])))
+        XCTAssertEqual(CodeSignatureCheck.settingsNote(permitted: permitted([flag: true])),
+                       "This build cannot use timed approvals. The limits below are saved settings only.")
         XCTAssertFalse(permitted([flag: "unexpected"]))
         XCTAssertFalse(CodeSignatureCheck.permitsSessions(in: nil))
         XCTAssertFalse(CodeSignatureCheck.permitsSessions(in: [kSecCodeInfoTeamIdentifier as String: "TEAM"]))

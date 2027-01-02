@@ -50,6 +50,15 @@ public enum CodeSignatureCheck {
     /// authentication if we cannot establish the binary's entitlements.
     static let permitsSigningSessions = permitsSessions(in: try? signingInformation())
 
+    package static var sessionSettingsNote: String? {
+        settingsNote(permitted: permitsSigningSessions)
+    }
+
+    static func settingsNote(permitted: Bool) -> String? {
+        guard !permitted else { return nil }
+        return "This build cannot use timed approvals. The limits below are saved settings only."
+    }
+
     static func permitsSessions(in info: [String: Any]?) -> Bool {
         guard let info, let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty,
               let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] else {
