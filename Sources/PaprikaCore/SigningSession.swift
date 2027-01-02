@@ -87,7 +87,17 @@ extension KeyManager {
     /// Allowing more takes Touch ID; turning things off doesn't, so
     /// nothing has to be proven to make Paprika ask more often.
     public func changeSessions(name: String, git: SessionChange, ssh: SessionChange) throws {
+        try changeSessions(name: name, expectedFingerprint: nil, git: git, ssh: ssh)
+    }
+
+    /// A menu can stay open while a key is deleted and replaced under
+    /// the same name. Only edit the fingerprint shown in that menu.
+    package func changeSessions(name: String, expectedFingerprint: String?,
+                                git: SessionChange, ssh: SessionChange) throws {
         let fingerprint = try sessionFingerprint(name: name)
+        if let expectedFingerprint, expectedFingerprint != fingerprint {
+            throw KeyManagerError.itemNotFound
+        }
         let allowing = [git, ssh].compactMap { change -> String? in
             guard case .allow(let a) = change else { return nil }
             return "\(a.signatures) signatures in \(a.minutes) min"

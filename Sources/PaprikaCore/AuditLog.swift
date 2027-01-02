@@ -42,7 +42,7 @@ import os
 /// operation happened at time T for context C," not "reconstruct the
 /// exact contents of what was signed."
 public final class AuditLog {
-    public struct Entry: Codable {
+    public struct Entry: Codable, Sendable {
         public let ts: String
         public let key: String
         public let data_sha256: String
@@ -64,6 +64,13 @@ public final class AuditLog {
 
     private let path: URL
     private let queue = DispatchQueue(label: "com.paprika.audit")
+    private var onAppend: (@Sendable () -> Void)?
+
+    /// Refresh the menu only after a successful write, including single-use
+    /// approvals. Never wait for AppKit on the signing queue.
+    package func observeAppends(_ handler: @escaping @Sendable () -> Void) {
+        queue.sync { onAppend = handler }
+    }
 
     /// Default location. Creates `~/Library/Logs/paprika/` if missing.
     public static func `default`() -> AuditLog {
@@ -117,10 +124,38 @@ public final class AuditLog {
                 try handle.seekToEnd()
                 try handle.write(contentsOf: jsonData)
                 try handle.write(contentsOf: Data([0x0A])) // newline
+                if let onAppend { DispatchQueue.main.async(execute: onAppend) }
             } catch {
                 AuditLog.logger.error("audit log write failed: \(error.localizedDescription, privacy: .public)")
             }
         }
+    }
+
+    /// Newest first. Bound menu reads independently of the lifetime of the
+    /// log and skip any partial first or last line.
+    package func recentEntries(limit: Int) throws -> [Entry] {
+        guard limit > 0 else { return [] }
+        let fd = open(path.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else {
+            if errno == ENOENT { return [] }
+            throw CocoaError(.fileReadUnknown)
+        }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let size = try file.seekToEnd()
+        let count = min(size, 64 * 1024)
+        try file.seek(toOffset: size - count)
+        var data = try file.read(upToCount: Int(count)) ?? Data()
+        if size > count { data = data.drop(while: { $0 != 10 }) }
+        guard let end = data.lastIndex(of: 10) else { return [] }
+        let decoder = JSONDecoder()
+        return Array(data[..<end].split(separator: 10).reversed().lazy.compactMap {
+            try? decoder.decode(Entry.self, from: $0)
+        }.prefix(limit))
     }
 
     /// Read the full audit log as decoded entries. Useful for

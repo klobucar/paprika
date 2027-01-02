@@ -75,9 +75,9 @@ final class SessionMonitorTests: XCTestCase {
         open(session)
         let status = try XCTUnwrap(session.status)
         let menu = monitor.updateMenu(for: status, time: "4:30")
-        XCTAssertTrue(menu.items.contains { $0.title.hasSuffix("   git") })
+        XCTAssertTrue(menu.item(withTitle: "Session signatures")!.submenu!.items.contains { $0.title.hasSuffix("   git") })
         XCTAssertEqual(SessionMonitor.title(for: status, time: "4:30", flashing: false), "1/2 · 4:30")
-        let end = try XCTUnwrap(menu.items.last)
+        let end = try XCTUnwrap(menu.item(withTitle: "End session now"))
         XCTAssertEqual(end.title, "End session now")
         XCTAssertTrue(end.target === monitor)
         _ = monitor.perform(try XCTUnwrap(end.action), with: end)
@@ -115,15 +115,15 @@ final class SessionMonitorTests: XCTestCase {
         let final = SessionStatus(keyName: "work", kind: .git, seconds: 260, used: 2, signatures: 2,
                                   recent: initial.recent + [.init(at: Date(), requester: "last")])
         monitor.updateMenu(for: final, time: "4:20")
-        XCTAssertTrue(menu.items.contains { $0.title.hasSuffix("   last") })
+        XCTAssertTrue(menu.item(withTitle: "Session signatures")!.submenu!.items.contains { $0.title.hasSuffix("   last") })
         XCTAssertNil(menu.item(withTitle: "End session now"))
         let replacement = SessionStatus(keyName: "new", kind: .ssh(user: "dev", host: "server", fingerprint: "id"),
                                         seconds: 120, used: 1, signatures: 3, recent: initial.recent)
         monitor.updateMenu(for: replacement, time: "2:00")
-        XCTAssertFalse(menu.items.contains { $0.title.hasSuffix("   last") })
+        XCTAssertFalse(menu.item(withTitle: "Session signatures")!.submenu!.items.contains { $0.title.hasSuffix("   last") })
         XCTAssertNotNil(menu.item(withTitle: "dev at server"))
         XCTAssertNil(menu.item(withTitle: "Every repository"))
-        XCTAssertEqual(menu.items.last?.title, "End session now")
+        XCTAssertNotNil(menu.item(withTitle: "End session now"))
     }
 
     @MainActor
@@ -132,7 +132,7 @@ final class SessionMonitorTests: XCTestCase {
         XCTAssertTrue(image.isValid)
         XCTAssertTrue(image.isTemplate)
         XCTAssertEqual(image.size, NSSize(width: 18, height: 18))
-        XCTAssertEqual(image.accessibilityDescription, "Paprika session")
+        XCTAssertEqual(image.accessibilityDescription, "Paprika")
     }
 
     @MainActor
@@ -143,7 +143,7 @@ final class SessionMonitorTests: XCTestCase {
                                    recent: [.init(at: Date(), requester: "last")])
         XCTAssertEqual(SessionMonitor.title(for: status, time: "1:00", flashing: true), "Signed · 2/2")
         let menu = monitor.updateMenu(for: status, time: "1:00")
-        XCTAssertTrue(menu.items.contains { $0.title.hasSuffix("   last") })
+        XCTAssertTrue(menu.item(withTitle: "Session signatures")!.submenu!.items.contains { $0.title.hasSuffix("   last") })
         XCTAssertNil(menu.item(withTitle: "End session now"))
     }
 }

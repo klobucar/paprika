@@ -288,6 +288,9 @@ struct Serve: ParsableCommand {
             """
     )
 
+    @Flag(help: "Only show the menu bar icon during a signing session")
+    var hideWhenIdle = false
+
     func run() throws {
         restartFromRealPathIfSymlinked()
         try CodeSignatureCheck.requireTeamIdentifier()
@@ -316,15 +319,16 @@ struct Serve: ParsableCommand {
         let socketPath = socketDir.appendingPathComponent("agent.sock").path
 
         // Sign requests are shown in a window of Paprika's own, which needs
-        // an app on the main thread. An accessory app has no Dock icon and
-        // no menu bar. Outside a login session (over ssh, say) there is no
+        // an app on the main thread. An accessory app has no Dock icon.
+        // Outside a login session (over ssh, say) there is no
         // screen to put a window on, and the agent runs as it did before
         // it had one.
         let app: NSApplication? = CGSessionCopyCurrentDictionary() == nil ? nil : .shared
         app?.setActivationPolicy(.accessory)
 
         let keyManager = KeyManager()
-        let server = AgentServer(socketPath: socketPath, keyManager: keyManager,
+        let audit = AuditLog.default()
+        let server = AgentServer(socketPath: socketPath, keyManager: keyManager, auditLog: audit,
                                  approver: app == nil ? nil : ApprovalWindow())
 
         let monitor = app.map { _ in SessionMonitor(server.session) }
@@ -350,12 +354,20 @@ struct Serve: ParsableCommand {
         intSource.setEventHandler(handler: shutdown)
         intSource.resume()
 
-        withExtendedLifetime((termSource, intSource, monitor)) {
-            // Both serve the main queue, where the signal handlers run.
-            if let app { app.run() }
-            dispatchMain()
-        }
+        monitor?.start(manager: keyManager, audit: audit, hideWhenIdle: hideWhenIdle, quit: shutdown)
+        // Held for the life of the process. withExtendedLifetime can't do
+        // this around a body that never returns: with nothing after it, the
+        // optimizer released the menu bar monitor as soon as it started.
+        Resident.objects = [termSource, intSource, monitor as Any]
+        // Both serve the main queue, where the signal handlers run.
+        if let app { app.run() }
+        dispatchMain()
     }
+}
+
+/// What the agent needs until it exits.
+enum Resident {
+    nonisolated(unsafe) static var objects: [Any] = []
 }
 
 struct Install: ParsableCommand {

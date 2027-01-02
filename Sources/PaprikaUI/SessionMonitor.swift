@@ -1,19 +1,24 @@
 import AppKit
 import PaprikaCore
 
-/// The menu bar item for an open timed approval: signatures used, time
-/// left, who signed lately, and a way to end it.
+/// Paprika stays in the menu bar while the agent is running. Only active
+/// sessions need a timer and a countdown beside the icon.
 /// Owned by the accessory app for the duration of the agent's run loop.
 public final class SessionMonitor: NSObject {
     private let session: SigningSession
     private var item: NSStatusItem?
     private var timer: Timer?
-    private let sessionMenu = NSMenu()
+    private let menu = AgentMenu()
+    private var started = false
+    private var hideWhenIdle = false
+    private var sessionRows: [String] = []
+    private let countdown = MenuLine()
+
     static let icon: NSImage? = {
         let image = NSImage(data: Data(PackageResources.PaprikaMenu_png))
         image?.size = NSSize(width: 18, height: 18)
         image?.isTemplate = true
-        image?.accessibilityDescription = "Paprika session"
+        image?.accessibilityDescription = "Paprika"
         return image
     }()
 
@@ -65,6 +70,14 @@ public final class SessionMonitor: NSObject {
         }
     }
 
+    public func start(manager: KeyManager, audit: AuditLog, hideWhenIdle: Bool,
+                      quit: @escaping () -> Void) {
+        self.hideWhenIdle = hideWhenIdle
+        started = true
+        menu.start(manager: manager, log: audit, quit: quit)
+        redraw()
+    }
+
     deinit {
         timer?.invalidate()
         workspace.removeObserver(self)
@@ -103,27 +116,34 @@ public final class SessionMonitor: NSObject {
 
     private func redraw() {
         let flashing = flashedAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
-        guard let status = session.status ?? (flashing ? finalStatus : nil) else {
-            finalStatus = nil
-            sessionMenu.cancelTracking()
-            sessionMenu.removeAllItems()
-            if let item { NSStatusBar.system.removeStatusItem(item) }
-            timer?.invalidate()
-            timer = nil
-            item = nil
-            return
-        }
-        if item == nil {
-            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
-            RunLoop.main.add(timer, forMode: .common)
-            self.timer = timer
+        let status = session.status ?? (flashing ? finalStatus : nil)
+        if started && item == nil && (status != nil || !hideWhenIdle) {
             item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             item?.button?.image = Self.icon
             item?.button?.imagePosition = .imageLeading
-            item?.menu = sessionMenu
+            item?.menu = menu.root
+        }
+        guard let status else {
+            finalStatus = nil
+            timer?.invalidate()
+            timer = nil
+            item?.button?.title = ""
+            item?.button?.contentTintColor = nil
+            item?.button?.toolTip = "Paprika · Agent running"
+            updateMenu(for: nil, time: "")
+            if hideWhenIdle, let item {
+                menu.root.cancelTracking()
+                NSStatusBar.system.removeStatusItem(item)
+                self.item = nil
+            }
+            return
         }
         guard let button = item?.button else { return }
-
+        if timer == nil {
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        }
         let time = String(format: "%d:%02d", status.seconds / 60, status.seconds % 60)
         button.title = Self.title(for: status, time: time, flashing: flashing)
         button.contentTintColor = flashing ? .systemOrange : nil
@@ -139,57 +159,62 @@ public final class SessionMonitor: NSObject {
     /// AppKit keeps tracking the menu it opened. Update its labels in place
     /// on the common-mode timer, including while the user is in the menu.
     @discardableResult
-    func updateMenu(for status: SessionStatus, time: String) -> NSMenu {
-        let menu = sessionMenu
-        let canEnd = status.used < status.signatures
-        var index = 0
-        func line(_ text: String, header: Bool = false) {
-            let row: MenuLine
-            if index < menu.numberOfItems, let existing = menu.item(at: index) as? MenuLine {
-                row = existing
-            } else {
-                row = MenuLine(header: header)
-                menu.insertItem(row, at: index)
+    func updateMenu(for status: SessionStatus?, time: String) -> NSMenu {
+        let root = menu.root
+        guard let status else {
+            if !sessionRows.isEmpty || root.index(of: menu.sessionEnd) == 1 {
+                replaceSession(with: [MenuLine("No active session")])
+                sessionRows = []
             }
-            row.update(text)
-            index += 1
+            return root
         }
+        let heading: String
+        let scope: String
         switch status.kind {
         case .git:
-            line("Git signing session", header: true)
-            line("Every repository")
+            heading = "Git signing session"
+            scope = "Every repository"
         case .ssh(let user, let host, _):
-            line("SSH login session", header: true)
-            line("\(user) at \(host)")
+            heading = "SSH login session"
+            scope = "\(user) at \(host)"
         }
-        line(status.keyName)
-        line("\(time) left · \(status.used) of \(status.signatures) signatures")
-        if index == menu.numberOfItems { menu.addItem(.separator()) }
-        index += 1
-        line("Recent signatures", header: true)
-        for use in status.recent.reversed() {
+        let recent = status.recent.reversed().map { use in
             let who = use.requester.isEmpty ? "unknown program" : use.requester
-            line("\(Self.clock.string(from: use.at))   \(who)")
+            return "\(Self.clock.string(from: use.at))   \(who)"
         }
-        // The history shrinks when another session replaces this one.
-        while index < menu.numberOfItems, menu.item(at: index) is MenuLine {
-            menu.removeItem(at: index)
+        let count = "\(status.used) of \(status.signatures) signatures"
+        countdown.update("\(time) left · \(count)")
+        let rows = [heading, scope, status.keyName, count] + recent
+        guard rows != sessionRows else { return root }
+        sessionRows = rows
+        var items: [NSMenuItem] = [MenuLine(heading, header: true), MenuLine(scope),
+                                  MenuLine(status.keyName), countdown]
+        let history = NSMenuItem(title: "Session signatures", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        for line in recent { submenu.addItem(MenuLine(line)) }
+        history.submenu = submenu
+        items.append(history)
+        if status.used < status.signatures {
+            let end = NSMenuItem(title: "End session now", action: #selector(end), keyEquivalent: "")
+            end.target = self
+            items.append(end)
         }
-        if canEnd && index == menu.numberOfItems {
-            menu.addItem(.separator())
-            menu.addItem(withTitle: "End session now", action: #selector(end), keyEquivalent: "").target = self
-        } else if !canEnd {
-            while menu.numberOfItems > index { menu.removeItem(at: index) }
-        }
-        return menu
+        replaceSession(with: items)
+        return root
+    }
+
+    private func replaceSession(with items: [NSMenuItem]) {
+        let root = menu.root
+        while root.index(of: menu.sessionEnd) > 1 { root.removeItem(at: 1) }
+        for (offset, item) in items.enumerated() { root.insertItem(item, at: 1 + offset) }
     }
 }
 
 /// A read-only label keeps normal text contrast without acting like a command.
-private final class MenuLine: NSMenuItem {
+final class MenuLine: NSMenuItem {
     private let label = NSTextField(labelWithString: "")
 
-    init(header: Bool = false) {
+    init(_ text: String = "", header: Bool = false) {
         super.init(title: "", action: nil, keyEquivalent: "")
         isEnabled = false
         let font = NSFont.menuFont(ofSize: 0)
@@ -201,6 +226,7 @@ private final class MenuLine: NSMenuItem {
         row.alignment = .centerY
         row.edgeInsets = NSEdgeInsets(top: 3, left: 16, bottom: 3, right: 16)
         view = row
+        update(text)
     }
 
     required init(coder: NSCoder) { fatalError("MenuLine is created programmatically") }

@@ -123,7 +123,7 @@ Durations are 1–30 minutes and limits 2–100 signatures, counting the one you
 
 Paprika also narrows a session to the running app or service the first request came from: the process launchd started, such as iTerm, a tmux server or a launch agent. Requests from another app, or from a later launch of the same one, ask again. This is a hurdle, not a boundary. Another program running as you may be able to get that app to start it, so the window doesn't present it as one.
 
-The menu bar shows signatures used and time left, for example `3/5 · 4:21`, and briefly changes on each signature made without a prompt. Its menu lists recent signatures and which program asked for each, with **End session now**. Starting a session replaces the one before it. A session also ends when you lock the screen, the Mac sleeps, the agent exits, the key's setting changes or the key is deleted. Requests marked as forwarded, requests on a connection whose forwarding information Paprika couldn't verify, software keys and system-dialog approvals are always single-use. An SSH client that sends no forwarding information at all looks local, so don't forward your agent while a session is open.
+During a session the menu bar shows signatures used and time left, for example `3/5 · 4:21`, and briefly changes on each signature made without a prompt. Its menu lists recent signatures and which program asked for each, with **End session now**. Starting a session replaces the one before it. A session also ends when you lock the screen, the Mac sleeps, the agent exits, the key's setting changes or the key is deleted. Requests marked as forwarded, requests on a connection whose forwarding information Paprika couldn't verify, software keys and system-dialog approvals are always single-use. An SSH client that sends no forwarding information at all looks local, so don't forward your agent while a session is open.
 
 If the enclave rejects a reused approval, that request fails and the session ends. Retry to approve again. Run `paprika status --audit` to see how each signature was approved. The entry that opened a session says what it covers, and each signature made under it carries the same `[session ID]` marker and its count, such as `session signature 3 of 5`.
 
@@ -132,6 +132,8 @@ If the enclave rejects a reused approval, that request fails and the session end
 `paprika delete github` permanently deletes the key. Make sure you still have another way into any account or server that uses it. To stop the background agent and remove its launchd entry while keeping your keys, use `paprika uninstall`.
 
 ## Status and logs
+
+Paprika stays in the menu bar while the agent runs. Its menu lists your keys, with each one's fingerprint, **Copy Public Key** and its timed-approval limits, and your last five signatures from the audit log, marking those made without a prompt. Allowing timed approvals from the menu takes Touch ID, as it does with `paprika session`. Create and delete keys with the command line. **Settings** can hide recent signatures, and `paprika serve --hide-when-idle` shows the icon only during a session.
 
 `paprika status` shows the signing identity, launchd entry, socket, and key count. Use `paprika status --keys` for key names and fingerprints or `paprika status --audit --tail 10` for recent signing activity. Audit entries can include usernames, hostnames, and signing times.
 
