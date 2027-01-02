@@ -24,6 +24,8 @@ public struct Requester: Equatable, Sendable, CustomStringConvertible {
     public let appName: String?
     /// That app's icon, when there is a safe place to read it from.
     public let appIcon: AppIcon?
+    /// User-editable hints. Never substitute these for the requester identity.
+    public internal(set) var unverifiedContainer: AppleContainer?
 
     public init(programs: [String], appName: String? = nil, appIcon: AppIcon? = nil) {
         self.programs = programs
@@ -48,6 +50,13 @@ public struct Requester: Equatable, Sendable, CustomStringConvertible {
 
 /// Finds the process on the other end of an agent connection.
 enum PeerProcess {
+    static func requester(pid: pid_t) -> Requester? {
+        let chain = ancestry(of: pid)
+        guard var result = requester(chain), let peer = chain.first else { return nil }
+        result.unverifiedContainer = AppleContainer.identify(pid: pid, executable: peer.path)
+        return result
+    }
+
     struct Process: Equatable {
         let name: String
         let path: String
