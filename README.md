@@ -21,7 +21,7 @@ Paprika works with OpenSSH clients, including Git and rsync when they use OpenSS
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/approval-window-dark.png">
-    <img src="assets/approval-window-light.png" width="500" alt="Paprika's approval window. Terminal wants to sign with the key named github, for an SSH login as git, requested via git and ssh. Below are a Deny button and Authorize with Touch ID.">
+    <img src="assets/approval-window-light.png" width="500" alt="Paprika's approval window. Terminal wants an SSH login to github.com as git, requested via git and ssh, with the key named github. Below are a Deny button and Authorize with Touch ID.">
   </picture>
 </p>
 
