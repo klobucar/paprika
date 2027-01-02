@@ -11,6 +11,12 @@ import os
 //   log show --predicate 'subsystem == "com.paprika.agent"' --last 1h
 private let logger = Logger(subsystem: "com.paprika.agent", category: "server")
 
+extension String {
+    /// A single terminal line, with the same character exclusions as the
+    /// approval prompt but no length limit on paths or audit details.
+    package var terminalSafe: String { AgentServer.promptSafe(self, limit: .max) }
+}
+
 public class AgentServer {
     // SSH agent protocol caps messages around 256 KB. Anything larger is
     // spec-violating and, left unbounded, lets a local client force the
@@ -58,6 +64,7 @@ public class AgentServer {
     /// Shows each sign request in its own window. Nil leaves the asking
     /// to the system Touch ID dialog.
     private let approver: SignApprover?
+    public let session: SigningSession
 
     /// Names the server a login is for, from its host key.
     private let knownHosts: KnownHosts
@@ -84,6 +91,9 @@ public class AgentServer {
         let fd: Int32
         /// The process that connected, read once at accept.
         let peerPID: pid_t?
+        /// When that process started, also read at accept. A later look
+        /// at the PID checks against it, in case the PID was reused.
+        let peerStarted: UInt64?
         /// Reads and message framing.
         let io = DispatchQueue(label: "com.paprika.agent.client.io")
         /// Requests run here one at a time, so replies go out in request
@@ -100,10 +110,14 @@ public class AgentServer {
         var gone = false              // guarded by server lock
         /// The connections this client has said it is signing for.
         var bindings = SessionBindings()  // work queue only
+        /// Set when ssh tried to bind this connection and Paprika refused:
+        /// it may be forwarded, so it never gets a timed approval.
+        var bindRefused = false  // work queue only
 
         init(fd: Int32, peerPID: pid_t?) {
             self.fd = fd
             self.peerPID = peerPID
+            peerStarted = peerPID.flatMap { PeerProcess.instance($0)?.started }
         }
     }
 
@@ -123,6 +137,7 @@ public class AgentServer {
         self.auditLog = auditLog
         self.approver = approver
         self.knownHosts = knownHosts
+        self.session = SigningSession(currentPolicy: keyManager.sessionPolicy)
     }
 
     public func start() throws {
@@ -172,6 +187,7 @@ public class AgentServer {
     /// Stop accepting and drop every client. `paprika serve` just exits;
     /// tests call this so finished servers don't linger.
     public func stop() {
+        session.end()
         acceptQueue.sync {
             acceptSource?.cancel()   // its cancel handler closes the socket
             acceptSource = nil
@@ -506,6 +522,7 @@ public class AgentServer {
             send(Self.success, to: client)
         } catch {
             logger.info("session-bind refused: \(String(describing: error), privacy: .public)")
+            client.bindRefused = true
             sendFailure(to: client)
         }
     }
@@ -566,28 +583,58 @@ public class AgentServer {
         }
         logger.info("signing: \(reason, privacy: .public) with key \(keyName, privacy: .public)")
 
-        let postQuantum = (try? keyManager.isPostQuantum(name: keyName)) == true
+        let postQuantum: Bool
+        do {
+            postQuantum = try keyManager.isPostQuantum(name: keyName)
+        } catch {
+            logger.error("refusing to sign: can't tell what kind of key \(keyName, privacy: .public) is: \(error.localizedDescription, privacy: .public)")
+            return Self.failure
+        }
         if postQuantum {
             logger.warning("key \(keyName, privacy: .public) is a software post-quantum key: its private key is held in agent memory while signing")
         }
 
-        // One context per request, thrown away after it, so no approval
-        // ever covers a second signature.
-        let authentication = LAContext()
-        defer { authentication.invalidate() }
+        // A policy turned off or changed since the grant opened ends it
+        // here too, not only on the menu bar's next tick.
+        session.revalidate()
+        let fingerprint = SSHKeyFormat.fingerprint(blob: keyBlob)
+        let scope: SigningSession.Scope?
+        let origin: PeerProcess.Origin?
+        if approver != nil, !postQuantum, !client.bindRefused,
+           let target = SigningTarget(data: dataToSign, key: keyBlob, destination: destination),
+           let limit = keyManager.sessionPolicy(fingerprint)?.limit(for: target),
+           let pid = client.peerPID, let started = client.peerStarted,
+           let found = PeerProcess.origin(of: pid, started: started) {
+            origin = found
+            scope = .init(fingerprint: fingerprint, target: target, limit: limit, origin: found.id)
+        } else {
+            origin = nil
+            scope = nil
+        }
+        let requesterName = requester?.description ?? ""
+        let active = scope.flatMap { session.claim($0, requester: requesterName) }
+        let epoch = session.epoch
+        let authentication = active?.context ?? LAContext()
+        var retained = active != nil
+        defer { if !retained { authentication.invalidate() } }
+        var chosen: SessionAllowance?
 
-        if let approver {
-            let request = SignApprovalRequest(
+        if let approver, active == nil {
+            var request = SignApprovalRequest(
                 action: purpose.action(to: destination?.host),
                 reason: reason,
                 keyName: Self.promptSafe(keyName),
                 keyType: SSHKeyFormat.keyTypeName(blob: keyBlob),
                 keyInEnclave: !postQuantum,
-                fingerprint: SSHKeyFormat.fingerprint(blob: keyBlob),
+                fingerprint: fingerprint,
                 requester: requester,
                 destination: destination)
+            if let scope {
+                request.session = .init(kind: scope.target.kind,
+                                        choices: SessionAllowance.choices(under: scope.limit.allowance))
+            }
             do {
-                try approver.approve(request, context: authentication) { [lock] in
+                chosen = try approver.approve(request, context: authentication) { [lock] in
                     lock.withLock { client.gone }
                 }
             } catch SignApprovalError.unavailable(let why) {
@@ -607,15 +654,36 @@ public class AgentServer {
         let signature: Data
         do {
             signature = try keyManager.sshSignature(
-                data: dataToSign, keyName: keyName, reason: reason, context: authentication)
+                data: dataToSign, keyName: keyName, reason: reason, context: authentication,
+                expectedEnclaveKey: scope == nil ? nil : keyBlob)
         } catch {
+            if active != nil { session.end() }
             logger.error("signing error: \(error.localizedDescription, privacy: .public)")
             return Self.failure
         }
 
         // Only audit on success — a denied Touch ID prompt throws above
         // and we don't want to record "something tried to sign X."
-        auditLog.record(keyName: keyName, data: dataToSign, context: reason)
+        var sessionID = active?.id
+        var context = reason
+        if let active {
+            session.settle(active.id)
+            context += "; session signature \(active.used) of \(active.allowance.signatures)"
+        } else if let scope, let origin, let chosen, !peerHasLeft(client),
+                  keyManager.sessionPolicy(fingerprint)?.limit(for: scope.target) == scope.limit {
+            sessionID = session.open(scope: scope, name: Self.promptSafe(keyName), allowance: chosen,
+                                     context: authentication, epoch: epoch, requester: requesterName)
+            retained = sessionID != nil
+            // The opening entry says what the session covers, so the log
+            // shows what each later signature was allowed under.
+            if retained {
+                context += "; opened session: up to \(chosen.signatures) signatures within \(chosen.minutes) min"
+                    + " for \(scope.target.label), from \(origin.auditDescription)"
+            }
+        }
+        auditLog.record(keyName: keyName, data: dataToSign, context: context,
+                        approval: active == nil ? "touch" : "session", session: sessionID,
+                        action: purpose.action(to: destination?.host))
 
         var responseWriter = SSHWriter()
         responseWriter.write(UInt8(14)) // SSH2_AGENT_SIGN_RESPONSE
@@ -764,8 +832,14 @@ enum SignPurpose: Equatable {
     func action(to host: SignDestination.Host?) -> String {
         guard case .login(let user, let service) = self, let host else { return plainAction }
         let extra = service == "ssh-connection" ? "" : " (\(service))"
+        // What is wrong with the host comes before the user name, which
+        // the client chose: a long one mustn't push the warning out of view.
+        let who = ", as \(user)\(extra)"
+        if host.revoked { return "SSH login to a host with a revoked key" + who }
         if host.names.isEmpty {
-            return "SSH login as \(user)\(extra) to a host " + (host.known ? "with a hashed name" : "not in known_hosts")
+            if host.known { return "SSH login to a host with a hashed name" + who }
+            if host.lookupIncomplete { return "SSH login to a host with an incomplete known_hosts check" + who }
+            return "SSH login to a host not in known_hosts" + who
         }
         return "SSH login to \(host.displayName) as \(user)\(extra)"
     }

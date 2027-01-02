@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Names a server by its host key, from the user's known_hosts files:
@@ -9,7 +10,7 @@ import Foundation
 public struct KnownHosts: Sendable {
     public let files: [URL]
 
-    /// A file longer than this is read only this far.
+    /// Larger files may supply display names but preclude timed approvals.
     static let maxFileLength = 4 * 1024 * 1024
     /// Most names kept for one key.
     static let maxNames = 8
@@ -34,11 +35,34 @@ public struct KnownHosts: Sendable {
     public func host(for hostKey: Data) -> SignDestination.Host {
         var known = false
         var names: [String] = []
+        var revoked = false
+        var incomplete = false
         for file in files {
-            guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
+            // Only a missing optional file is harmless. FileHandle can
+            // report other failures (including directories) as missing.
+            let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else {
+                if errno != ENOENT { incomplete = true }
+                continue
+            }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? handle.close() }
-            guard let data = try? handle.read(upToCount: Self.maxFileLength) else { continue }
-            let found = Self.names(for: hostKey, in: String(decoding: data, as: UTF8.self))
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+                incomplete = true
+                continue
+            }
+            let data: Data
+            do {
+                data = try handle.read(upToCount: Self.maxFileLength + 1) ?? Data()
+            } catch {
+                incomplete = true
+                continue
+            }
+            // A partial file may have a revocation beyond the read limit.
+            if data.count > Self.maxFileLength { incomplete = true }
+            let found = Self.names(for: hostKey, in: String(decoding: data.prefix(Self.maxFileLength), as: UTF8.self))
+            revoked = revoked || found.revoked
             known = known || found.known
             for name in found.names where !names.contains(name) && names.count < Self.maxNames {
                 names.append(name)
@@ -47,19 +71,25 @@ public struct KnownHosts: Sendable {
         return SignDestination.Host(
             names: names, known: known,
             fingerprint: SSHKeyFormat.fingerprint(blob: hostKey),
-            keyType: SSHKeyFormat.hostKeyTypeName(blob: hostKey))
+            keyType: SSHKeyFormat.hostKeyTypeName(blob: hostKey),
+            revoked: revoked, lookupIncomplete: incomplete)
     }
 
     /// The names one file's text has for a key. `known` is true even when
     /// a matching line's names are all hashed.
-    static func names(for hostKey: Data, in text: String) -> (known: Bool, names: [String]) {
+    static func names(for hostKey: Data, in text: String) -> (known: Bool, names: [String], revoked: Bool) {
         let wanted = hostKey.base64EncodedString()
+        var revoked = false
         var known = false
         var names: [String] = []
         for line in text.split(whereSeparator: \.isNewline) {
             let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            // hosts, key type, key. A line that starts with a marker is a
-            // certificate authority or a revoked key, not a host's own.
+            // A binding identifies a key, not a hostname. Conservatively
+            // honor any revocation of this key across all aliases and files.
+            if fields.count >= 4, fields[0] == "@revoked", fields[3] == wanted {
+                revoked = true
+                continue
+            }
             guard fields.count >= 3, let first = fields[0].first, first != "#", first != "@",
                   fields[2] == wanted else { continue }
             known = true
@@ -71,6 +101,6 @@ public struct KnownHosts: Sendable {
                 if !names.contains(name) { names.append(name) }
             }
         }
-        return (known, names)
+        return (known, names, revoked)
     }
 }

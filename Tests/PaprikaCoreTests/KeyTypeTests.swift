@@ -12,6 +12,17 @@ struct ToolResult {
 }
 
 extension XCTestCase {
+    /// The data `ssh-keygen -Y` signs for `message` (OpenSSH PROTOCOL.sshsig).
+    fileprivate func sshsigSignedData(message: Data, namespace: String) -> Data {
+        var writer = SSHWriter()
+        writer.writeRaw(Data("SSHSIG".utf8))
+        writer.write(namespace)
+        writer.write("")
+        writer.write("sha512")
+        writer.write(Data(SHA512.hash(data: message)))
+        return writer.data
+    }
+
     /// Run a tool under a timeout, so one that never exits fails the test
     /// instead of hanging it.
     func runTool(_ path: String, _ arguments: [String], environment: [String: String] = [:],
@@ -48,9 +59,10 @@ extension XCTestCase {
     }
 
     /// Start an agent for `keyManager` on a short socket path.
-    func startAgent(_ keyManager: KeyManager) throws -> String {
+    func startAgent(_ keyManager: KeyManager, approver: SignApprover? = nil) throws -> String {
         let socketPath = "/tmp/ppk-\(UUID().uuidString.prefix(8)).sock"
-        let server = AgentServer(socketPath: socketPath, keyManager: keyManager, auditLog: scratchAuditLog())
+        let server = AgentServer(socketPath: socketPath, keyManager: keyManager, auditLog: scratchAuditLog(),
+                                 approver: approver)
         try server.start()
         addTeardownBlock {
             server.stop()
@@ -87,6 +99,10 @@ extension XCTestCase {
 /// A key manager with no Secure Enclave keys, so tests of post-quantum
 /// keys never query the user's keychain.
 final class PostQuantumOnlyKeyManager: KeyManager {
+    override func sessionPolicy(_ fingerprint: String) -> SessionPolicy? {
+        XCTFail("Software keys should never consult session settings")
+        return nil
+    }
     override func listKeys() throws -> [String] { [] }
     override func getKey(name: String) throws -> SecKey? { nil }
 }
@@ -192,17 +208,6 @@ final class MLDSA44Ed25519Tests: XCTestCase {
     func testWrongSeedLengthThrows() {
         XCTAssertThrowsError(try MLDSA44Ed25519.publicKey(seeds: Data(count: 32)))
         XCTAssertThrowsError(try MLDSA44Ed25519.sign(Data(), seeds: Data(count: 65)))
-    }
-
-    /// The data `ssh-keygen -Y` signs for `message` (OpenSSH PROTOCOL.sshsig).
-    private func sshsigSignedData(message: Data, namespace: String) -> Data {
-        var writer = SSHWriter()
-        writer.writeRaw(Data("SSHSIG".utf8))
-        writer.write(namespace)
-        writer.write("")
-        writer.write("sha512")
-        writer.write(Data(SHA512.hash(data: message)))
-        return writer.data
     }
 
     /// Paprika signs with a key OpenSSH generated, and OpenSSH checks it.
@@ -357,6 +362,27 @@ final class PostQuantumKeyStoreTests: XCTestCase {
         }
         XCTAssertTrue(try manager.isPostQuantum(name: "pq"))
         XCTAssertEqual(try manager.allKeyNames(), ["pq"])
+    }
+
+    func testPostQuantumGitSigningAlwaysAsks() throws {
+        let (store, _) = try makeStore()
+        let manager = PostQuantumOnlyKeyManager(postQuantum: store)
+        try manager.generatePostQuantumKey(name: "pq")
+        let approver = ScriptedApprover()
+        let socket = try startAgent(manager, approver: approver)
+        var request = SSHWriter()
+        request.write(UInt8(13))
+        request.write(try XCTUnwrap(manager.publicKeyBlob(name: "pq")))
+        request.write(sshsigSignedData(message: Data("commit".utf8), namespace: "git"))
+        request.write(UInt32(0))
+        offMain {
+            let client = try RawAgentClient(path: socket)
+            for _ in 0..<2 {
+                client.send(agentFrame(request.data))
+                XCTAssertEqual(client.readFrame()?.first, 14)
+            }
+        }
+        XCTAssertEqual(approver.requests.map { $0.session != nil }, [false, false])
     }
 
     func testAgentServesThePostQuantumKey() throws {

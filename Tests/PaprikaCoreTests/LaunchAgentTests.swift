@@ -14,4 +14,11 @@ final class LaunchAgentTests: XCTestCase {
         XCTAssertEqual(plist["KeepAlive"] as? [String: Bool], ["SuccessfulExit": false, "Crashed": true])
         XCTAssertEqual(plist["ThrottleInterval"] as? Int, 10)
     }
+
+    func testHideWhenIdleIsPassedToServe() throws {
+        let data = try LaunchAgent.plist(executablePath: "/p", hideWhenIdle: true)
+        let plist = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertEqual(plist["ProgramArguments"] as? [String], ["/p", "serve", "--hide-when-idle"])
+    }
 }

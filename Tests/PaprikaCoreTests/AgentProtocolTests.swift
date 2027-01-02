@@ -6,6 +6,9 @@ import Security
 import LocalAuthentication
 
 class MockKeyManager: KeyManager {
+    var policy: SessionPolicy?
+    override func sessionPolicy(_ fingerprint: String) -> SessionPolicy? { policy }
+
     // Keep a persistent key for the test session
     private var testKey: SecKey?
     let curve: ECCurve
@@ -44,15 +47,10 @@ class MockKeyManager: KeyManager {
         return SecKeyCopyExternalRepresentation(publicKey, &error) as Data?
     }
     
-    override func sign(data: Data, keyName: String, reason: String = "", context: LAContext? = nil) throws -> Data {
-        guard let key = testKey else {
-            throw KeyManagerError.signingFailed("No test key available")
-        }
-        var error: Unmanaged<CFError>?
-        guard let signature = SecKeyCreateSignature(key, curve.signatureAlgorithm, data as CFData, &error) else {
-            throw KeyManagerError.signingFailed(error?.takeRetainedValue().localizedDescription ?? "Error")
-        }
-        return signature as Data
+    // Keep production key matching and signature creation under test.
+    override func signingKey(name: String, context: LAContext) throws -> SecKey {
+        guard let key = try getKey(name: name) else { throw KeyManagerError.itemNotFound }
+        return key
     }
 }
 
@@ -218,20 +216,52 @@ final class AgentProtocolTests: XCTestCase {
 }
 
 final class AuditLogTests: XCTestCase {
+    func testSessionOriginKeepsTheFullPathOnOneLine() {
+        let parent = "/Users/" + String(repeating: "a", count: 90)
+        let origin = PeerProcess.Origin(id: .init(pid: 123, started: 1),
+                                        process: .init(name: "git", path: parent + "/x\u{1B}\n/git"))
+        XCTAssertEqual(origin.auditDescription, "git (\(parent)/x??/git, pid 123)")
+    }
+
+    func testTerminalAuditProtectsAllFieldsWithoutChangingJSON() throws {
+        let path = try scratchDirectory().appendingPathComponent("signatures.log")
+        let log = AuditLog(path: path)
+        let id = UUID()
+        let tail = String(repeating: "a", count: 128) + " session signature 2 of 2"
+        let entry = AuditLog.Entry(ts: "time\r", key: "key\u{1B}", data_sha256: "hash",
+                                   context: "context\u{9B}\u{2028}\u{202E}" + tail, approval: "session\n",
+                                   session: id, action: nil, prev_sha256: "prev")
+        let bytes = try JSONEncoder().encode(entry)
+        try bytes.write(to: path)
+        let stored = try XCTUnwrap(log.readAll().first)
+        XCTAssertEqual(stored.terminalLine, "  time?  key?  [session? \(id)] context???\(tail)")
+        XCTAssertEqual(stored.context, entry.context)
+        XCTAssertEqual(try Data(contentsOf: path), bytes)
+    }
+
+    func testTerminalAuditHandlesEntriesBeforeSessions() throws {
+        let json = #"{"ts":"then","key":"key\tname","data_sha256":"hash","context":"old\nentry","prev_sha256":"prev"}"#
+        let entry = try JSONDecoder().decode(AuditLog.Entry.self, from: Data(json.utf8))
+        XCTAssertEqual(entry.terminalLine, "  then  key?name  old?entry")
+    }
+
     func testAppendAndChain() throws {
         let path = URL(fileURLWithPath: "/tmp/paprika-audit-\(UUID().uuidString.prefix(8)).log")
         defer { try? FileManager.default.removeItem(at: path) }
 
         let log = AuditLog(path: path)
         log.record(keyName: "test", data: Data("first".utf8), context: "ctx one")
-        log.record(keyName: "test", data: Data("second".utf8), context: "ctx two")
-        log.record(keyName: "test", data: Data("third".utf8), context: "ctx three")
+        let session = UUID()
+        log.record(keyName: "test", data: Data("second".utf8), context: "ctx two", approval: "touch", session: session)
+        log.record(keyName: "test", data: Data("third".utf8), context: "ctx three", approval: "session", session: session)
 
         let entries = log.readAll()
         let rawLines = log.readRawLines()
         XCTAssertEqual(entries.count, 3)
         XCTAssertEqual(rawLines.count, 3)
 
+        XCTAssertEqual(entries.map(\.approval), [nil, "touch", "session"])
+        XCTAssertEqual(entries.map(\.session), [nil, session, session])
         XCTAssertEqual(entries[0].key, "test")
         XCTAssertEqual(entries[0].context, "ctx one")
         XCTAssertEqual(entries[1].context, "ctx two")

@@ -12,29 +12,35 @@ struct UserAuthRequest: Equatable {
     let sessionID: Data
     /// As the client sent them; not yet safe to show.
     let user: String
+    let userBytes: Data
     let service: String
     /// The server's host key, from a hostbound request.
     let hostKey: Data?
+    /// Present only for complete requests. Display still accepts partial fields.
+    let signingKey: Data?
 
     init?(dataToSign data: Data) {
         var reader = SSHReader(data: data)
         guard let sessionID = try? reader.readData(),
               let msgType = try? reader.readByte(), msgType == 50,      // USERAUTH_REQUEST
-              let user = try? reader.readString(),
+              let userBytes = try? reader.readData(), let user = String(data: userBytes, encoding: .utf8),
               let service = try? reader.readString(),
               let method = try? reader.readString(),
               method == "publickey" || method == "publickey-hostbound-v00@openssh.com" else { return nil }
         self.sessionID = sessionID
         self.user = user
+        self.userBytes = userBytes
         self.service = service
-        if method != "publickey",
-           (try? reader.readByte()) != nil,      // has signature
-           (try? reader.readData()) != nil,      // key algorithm
-           (try? reader.readData()) != nil,      // the user's public key
-           let hostKey = try? reader.readData() {
-            self.hostKey = hostKey
+        let signed = try? reader.readByte()
+        let algorithm = try? reader.readData()
+        let key = try? reader.readData()
+        hostKey = method == "publickey" ? nil : try? reader.readData()
+        if signed == 1, let algorithm, let key, reader.readRest().isEmpty,
+           method == "publickey" || hostKey != nil {
+            var publicKey = SSHReader(data: key)
+            signingKey = (try? publicKey.readData()) == algorithm ? key : nil
         } else {
-            self.hostKey = nil
+            signingKey = nil
         }
     }
 }

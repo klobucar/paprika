@@ -14,6 +14,18 @@ struct ApprovalView: View {
     let requesterIcon: NSImage?
     /// The Touch ID glyph, already paired with the request's context.
     let glyph: NSView
+    /// Told the timed approval chosen, or nil for one signature.
+    let selectSession: (SessionAllowance?) -> Void
+    struct Selection: Equatable {
+        var timed = false
+        var choice = 0
+
+        func allowance(in offer: SessionOffer) -> SessionAllowance? {
+            guard timed, offer.choices.indices.contains(choice) else { return nil }
+            return offer.choices[choice]
+        }
+    }
+    @State private var selection = Selection()
     let deny: () -> Void
 
     /// Whether the programs are listed one to a line.
@@ -29,6 +41,9 @@ struct ApprovalView: View {
             parties
             summary
             details
+            if let offer = request.session {
+                sessionChoice(offer)
+            }
             actions
         }
         .padding(.horizontal, 24)
@@ -102,28 +117,30 @@ struct ApprovalView: View {
         }
     }
 
+    /// The headline says what is asked. The key has its own row below,
+    /// where a long name is cut in the middle rather than wrapped.
     private var summary: some View {
-        VStack(spacing: 6) {
-            headline
-                .font(.title3)
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
-            Text(verbatim: request.action)
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-        }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
+        headline
+            .font(.title3)
+            .multilineTextAlignment(.center)
+            .lineLimit(3)
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .combine)
     }
 
     private var headline: Text {
-        let key = Text(verbatim: request.keyName).fontWeight(.semibold)
         guard let name = request.requester?.displayName else {
-            return Text(verbatim: "Sign with ") + key + Text(verbatim: "?")
+            return Text(verbatim: request.action + "?")
         }
-        return Text(verbatim: name).fontWeight(.semibold) + Text(verbatim: " wants to sign with ") + key
+        return Text(verbatim: name).fontWeight(.semibold) + Text(verbatim: " " + Self.wants(request.action))
+    }
+
+    /// "Sign a file" reads as "wants to sign a file", and "SSH login to
+    /// … as git" as "wants an SSH login to … as git".
+    static func wants(_ action: String) -> String {
+        if action.hasPrefix("Sign ") { return "wants to s" + action.dropFirst() }
+        if action.hasPrefix("SSH ") { return "wants an " + action }
+        return "wants to: " + action
     }
 
     // MARK: Details
@@ -191,14 +208,41 @@ struct ApprovalView: View {
             row("Forwarded via", destination.forwardedThrough.map(\.displayName).joined(separator: " → "),
                 help: destination.forwardedThrough.map(Self.describe).joined(separator: "\n"))
         }
+        // Said in the window, not only in a tooltip.
+        let hosts = [destination.host].compactMap { $0 } + destination.forwardedThrough
+        if let warning = Self.warning(for: hosts) {
+            GridRow {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .gridCellColumns(2)
+                    .gridCellAnchor(.leading)
+            }
+        }
+    }
+
+    /// Revocation first: it's the one that means "don't".
+    static func warning(for hosts: [SignDestination.Host]) -> String? {
+        if hosts.contains(where: \.revoked) { return "known_hosts revokes a host key on this route" }
+        if hosts.contains(where: \.lookupIncomplete) { return "Paprika couldn't read all of known_hosts" }
+        return nil
     }
 
     /// Every name known_hosts has for a server, and its key.
-    private static func describe(_ host: SignDestination.Host) -> String {
-        let names = host.names.isEmpty
-            ? (host.known ? "In known_hosts under a hashed name" : "Not in known_hosts")
-            : host.names.joined(separator: ", ")
-        return "\(names)\n\(host.keyType) host key \(host.fingerprint)"
+    static func describe(_ host: SignDestination.Host) -> String {
+        var lines: [String] = []
+        if host.revoked { lines.append("Host key revoked in known_hosts") }
+        if !host.names.isEmpty {
+            lines.append(host.names.joined(separator: ", "))
+        } else if host.known {
+            lines.append("In known_hosts under a hashed name")
+        } else if !host.revoked && !host.lookupIncomplete {
+            lines.append("Not in known_hosts")
+        }
+        if host.lookupIncomplete { lines.append("Could not read all known_hosts entries") }
+        lines.append("\(host.keyType) host key \(host.fingerprint)")
+        return lines.joined(separator: "\n")
     }
 
     /// What ran, outermost first, down to the program that connected.
@@ -287,7 +331,87 @@ struct ApprovalView: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: Actions
+    // MARK: Timed approval
+
+    /// A checkbox, off until the user selects it: a session is an extra on
+    /// this approval, not a second way to answer. The disclosure is
+    /// always shown: who asked is context, and the window never suggests
+    /// the session is theirs alone.
+    private func sessionChoice(_ offer: SessionOffer) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Group {
+                if offer.choices.count == 1 {
+                    Toggle(Self.describe(offer.choices[0]), isOn: $selection.timed)
+                } else {
+                    // Picking a size selects the box: that's what it's for.
+                    let choice = Binding(get: { selection.choice },
+                                         set: { selection.choice = $0; selection.timed = true })
+                    let menu = Picker("Signatures", selection: choice) {
+                        ForEach(offer.choices.indices, id: \.self) { index in
+                            Text(Self.describe(offer.choices[index], short: true)).tag(index)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            Toggle("Don't ask again for the next", isOn: $selection.timed)
+                            menu
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Toggle("Don't ask again for the next", isOn: $selection.timed)
+                            menu.padding(.leading, 20)
+                        }
+                    }
+                }
+            }
+            .toggleStyle(.checkbox)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.quaternary))
+
+            Label {
+                disclosure(offer.kind)
+                    .font(.callout)
+                    .foregroundStyle(selection.timed ? .primary : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(selection.timed ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .onChange(of: selection) { _, value in selectSession(value.allowance(in: offer)) }
+    }
+
+    /// Counts the signatures that won't ask: the one being approved is
+    /// asked for now, so a limit of 5 leaves 4.
+    static func describe(_ allowance: SessionAllowance, short: Bool = false) -> String {
+        let more = allowance.signatures - 1
+        let signatures = more == 1 ? "signature" : "\(more) signatures"
+        let minutes = "\(allowance.minutes) min"
+        return short ? "\(more == 1 ? "1 signature" : signatures) · \(minutes)"
+                     : "Don't ask again for the next \(signatures) (\(minutes))"
+    }
+
+    /// Host and user come from the request, so they're drawn verbatim.
+    /// Until the box is selected it says what ticking it would allow.
+    private func disclosure(_ kind: SessionKind) -> Text {
+        let who = selection.timed ? "Any process running as you can "
+                                  : "If you select this, any process running as you could "
+        switch kind {
+        case .git:
+            return Text(verbatim: who + "sign Git data in ")
+                + Text(verbatim: "every repository").bold()
+                + Text(verbatim: " until the session ends, not only the one asking. Paprika can't tell which repository a signature is for.")
+        case .ssh(let user, let host, _):
+            return Text(verbatim: who + "log in as ")
+                + Text(verbatim: user).bold()
+                + Text(verbatim: " to ")
+                + Text(verbatim: host).bold()
+                + Text(verbatim: " until the session ends. Connections opened meanwhile stay open after it ends.")
+        }
+    }
 
     private var actions: some View {
         HStack(spacing: 12) {

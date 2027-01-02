@@ -13,22 +13,31 @@ public struct SignDestination: Equatable, Sendable {
         /// What known_hosts calls the server, already prompt-safe. Empty
         /// if its key isn't there, or is there under hashed names only.
         public let names: [String]
-        /// Whether known_hosts has the key at all.
+        /// A matching ordinary entry, including one with a hashed name.
         public let known: Bool
+        public let revoked: Bool
+        public let lookupIncomplete: Bool
+        var allowsSession: Bool { known && !revoked && !lookupIncomplete }
         /// The host key's "SHA256:…" fingerprint.
         public let fingerprint: String
         /// "Ed25519".
         public let keyType: String
 
-        public init(names: [String], known: Bool, fingerprint: String, keyType: String) {
+        public init(names: [String], known: Bool, fingerprint: String, keyType: String,
+                    revoked: Bool = false, lookupIncomplete: Bool = false) {
             self.names = names
             self.known = known
+            self.revoked = revoked
+            self.lookupIncomplete = lookupIncomplete
             self.fingerprint = fingerprint
             self.keyType = keyType
         }
 
-        /// The first name, or else the fingerprint.
-        public var displayName: String { names.first ?? fingerprint }
+        /// The first name, or else the fingerprint. A revoked key is never
+        /// shown by name alone, wherever the name ends up.
+        public var displayName: String {
+            revoked ? "revoked key \(fingerprint)" : names.first ?? fingerprint
+        }
     }
 
     /// True for a login, which has a server to name. False for any other
@@ -52,7 +61,7 @@ public struct SignDestination: Equatable, Sendable {
     var reasonSuffix: String {
         var suffix = ""
         if let host {
-            suffix += host.names.isEmpty ? " to host \(host.fingerprint)" : " to \(host.displayName)"
+            suffix += host.names.isEmpty && !host.revoked ? " to host \(host.fingerprint)" : " to \(host.displayName)"
         }
         if !forwardedThrough.isEmpty {
             suffix += (host == nil ? ", forwarded via " : " via ")
@@ -84,6 +93,9 @@ public struct SignApprovalRequest: Equatable, Sendable {
     /// Where the signature is headed. Nil when there is nothing to say:
     /// not a login, and not from a forwarded agent.
     public var destination: SignDestination?
+    /// The timed approvals on offer, or nil if this request can only be
+    /// approved once.
+    public var session: SessionOffer?
 
     public init(action: String, reason: String, keyName: String, keyType: String,
                 keyInEnclave: Bool, fingerprint: String, requester: Requester?,
@@ -121,7 +133,7 @@ public enum SignApprovalError: Error, CustomStringConvertible {
 ///
 /// The approval is still Touch ID, and still the enclave's to check: the
 /// approver only gets the user's fingerprint into `context`, which the
-/// agent made for this one signature and invalidates right after it.
+/// agent retains only for an explicitly selected timed approval.
 public protocol SignApprover: AnyObject {
     /// Shows `request` and returns once the user has approved it with
     /// Touch ID, leaving `context` authenticated. Throws a
@@ -130,6 +142,22 @@ public protocol SignApprover: AnyObject {
     /// Called off the main thread, one request at a time, and blocks
     /// until there is an answer. `isAbandoned` turns true if the client
     /// goes away in the meantime.
+    /// Returns the timed approval chosen from `request.session`, or nil
+    /// for this one signature only.
     func approve(_ request: SignApprovalRequest, context: LAContext,
-                 isAbandoned: @escaping @Sendable () -> Bool) throws
+                 isAbandoned: @escaping @Sendable () -> Bool) throws -> SessionAllowance?
+}
+
+/// What the window can offer instead of a single approval.
+public struct SessionOffer: Equatable, Sendable {
+    /// What a session would cover. Whoever asks, anything running as the
+    /// user could use it, and the window says so.
+    public let kind: SessionKind
+    /// Smallest first; never empty.
+    public let choices: [SessionAllowance]
+
+    public init(kind: SessionKind, choices: [SessionAllowance]) {
+        self.kind = kind
+        self.choices = choices
+    }
 }

@@ -12,16 +12,16 @@
 
 # Paprika
 
-Paprika is a command-line SSH agent for macOS. By default, it creates a P-384 private key in your Mac's Secure Enclave. The key stays there, and each signature requires Touch ID. You can use the same key to log in to a server, push to GitHub, or sign a Git commit.
+Paprika is a command-line SSH agent for macOS. By default, it creates a P-384 private key in your Mac's Secure Enclave. The key stays there, and each signature requires Touch ID by default. You can use the same key to log in to a server, push to GitHub, or sign a Git commit.
 
 Paprika also supports P-256 enclave keys and an optional [post-quantum key](docs/key-types.md#post-quantum-keys) that signs in software. It records signing requests in a hash-chained audit log.
 
-Paprika works with OpenSSH clients, including Git and rsync when they use OpenSSH. Clients with their own SSH implementation need to support the SSH agent protocol. You'll need to be at your Mac to approve each signature. For a menu bar app with a similar workflow, see [Secretive](https://github.com/maxgoedjen/secretive).
+Paprika works with OpenSSH clients, including Git and rsync when they use OpenSSH. Clients with their own SSH implementation need to support the SSH agent protocol. You can opt into [timed approvals](#timed-approvals) for batches of signatures. For a menu bar app with a similar workflow, see [Secretive](https://github.com/maxgoedjen/secretive).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/approval-window-dark.png">
-    <img src="assets/approval-window-light.png" width="500" alt="Paprika's approval window. Terminal wants to sign with the key named github, for an SSH login as git, requested via git and ssh. Below are a Deny button and Authorize with Touch ID.">
+    <img src="assets/approval-window-light.png" width="500" alt="Paprika's approval window. Terminal wants an SSH login to github.com as git, requested via git and ssh, with the key named github. Below are a Deny button and Authorize with Touch ID.">
   </picture>
 </p>
 
@@ -106,11 +106,34 @@ With `SSH_AUTH_SOCK` pointing to Paprika, `container run --ssh` forwards the age
 
 The approval window keeps the requesting app and programs visible. When Paprika can match the runtime to its host configuration, it lists the container ID, image, and host folder mounted at `/workspace` under **Unverified container details**. Programs running as you can change those details. Any process with access to the forwarded socket can request signatures.
 
+### Timed approvals
+
+A timed approval lets one Touch ID cover a short batch of signatures, such as a rebase that re-signs its commits. It ends when its time or its signatures run out, whichever comes first. Git signing and SSH logins are set separately on each key, and both start off. Allowing them takes Touch ID; turning them off doesn't. The settings are kept in the data protection keychain.
+
+```sh
+paprika session github                        # show the key's settings
+paprika session github --git 5m --limit 5     # Git: up to 5 signatures within 5 minutes
+paprika session github --git 30m --limit 50   # a longer ceiling
+paprika session github --ssh off              # SSH logins always ask
+```
+
+Durations are 1–30 minutes and limits 2–100 signatures, counting the one you approve. The values are ceilings. The approval window has a **Don't ask again** checkbox, off until you select it. It counts the signatures that won't ask, so a limit of 5 reads as the next 4. Its menu offers 5 signatures within 5 minutes, then 15 within 15, then the key's own limit, each cut down to fit.
+
+**While a session is open, any process running as you could use it.** The window shows which program asked, but the session isn't limited to that program, and the window says so. A Git session covers every repository: SSHSIG gives Paprika only a namespace and a digest, so it can't tell which repository or commit a signature is for. Only the `git` namespace can be covered; other namespaces always ask. An SSH session covers logins as one account to one host, identified by a host key listed in `known_hosts` and a verified connection binding. Paprika signs before the server runs anything, so it can't tell a fetch from a push. A connection that's already open stays open after its session ends.
+
+Paprika also narrows a session to the running app or service the first request came from: the process launchd started, such as iTerm, a tmux server or a launch agent. Requests from another app, or from a later launch of the same one, ask again. This is a hurdle, not a boundary. Another program running as you may be able to get that app to start it, so the window doesn't present it as one.
+
+During a session the menu bar shows signatures used and time left, for example `3/5 · 4:21`, and briefly changes on each signature made without a prompt. Its menu lists recent signatures and which program asked for each, with **End session now**. Starting a session replaces the one before it. A session also ends when you lock the screen, the Mac sleeps, the agent exits, the key's setting changes or the key is deleted. Requests marked as forwarded, requests on a connection whose forwarding information Paprika couldn't verify, software keys and system-dialog approvals are always single-use. An SSH client that sends no forwarding information at all looks local, so don't forward your agent while a session is open.
+
+If the enclave rejects a reused approval, that request fails and the session ends. Retry to approve again. Run `paprika status --audit` to see how each signature was approved. The entry that opened a session says what it covers, and each signature made under it carries the same `[session ID]` marker and its count, such as `session signature 3 of 5`.
+
 ### Remove a key or uninstall
 
 `paprika delete github` permanently deletes the key. Make sure you still have another way into any account or server that uses it. To stop the background agent and remove its launchd entry while keeping your keys, use `paprika uninstall`.
 
 ## Status and logs
+
+Paprika stays in the menu bar while the agent runs. Its menu lists your keys, with each one's fingerprint, **Copy Public Key** and its timed-approval limits, and your last five signatures from the audit log, marking those made without a prompt. Allowing timed approvals from the menu takes Touch ID, as it does with `paprika session`. Create and delete keys with the command line. **Settings** can hide recent signatures, and `paprika install --hide-when-idle` sets up the agent to show its icon only during a session.
 
 `paprika status` shows the signing identity, launchd entry, socket, and key count. Use `paprika status --keys` for key names and fingerprints or `paprika status --audit --tail 10` for recent signing activity. Audit entries can include usernames, hostnames, and signing times.
 
@@ -128,6 +151,7 @@ log show --predicate 'subsystem == "com.paprika.agent"' --last 1h
 | Command | What it does |
 |---|---|
 | `paprika generate NAME` | Create a key. See [Key types](#key-types) for `--curve` and `--pq`. |
+| `paprika session NAME [--git 5m\|off] [--ssh 5m\|off] [--limit N]` | Show or set [timed approvals](#timed-approvals). |
 | `paprika show NAME` | Print the public key, or its fingerprint with `--fingerprint`. |
 | `paprika delete NAME` | Permanently delete a key. |
 | `paprika git-setup [NAME]` | Configure Git to sign commits with a key. |
@@ -156,7 +180,7 @@ Run `paprika help COMMAND` for the options of any command.
 ## Threat model
 
 - **Enclave keys stay in the enclave.** A P-384 or P-256 private key is tied to your Mac and can't be exported or backed up. A `--pq` key is the exception: it signs in software.
-- **Each signature needs Touch ID.** One approval covers one signature. Paprika draws the window, and macOS and the Secure Enclave check your fingerprint.
+- **Touch ID is required by default.** One approval covers one signature unless you explicitly choose a timed approval. Paprika draws the window, and macOS and the Secure Enclave check your fingerprint.
 - **Any process running as you can ask the agent to sign.** Decline requests you didn't expect. The window names the requester as a hint, and Paprika never allows or refuses a request because of it.
 
 Paprika assumes macOS and the Secure Enclave are trusted. Read the full [threat model](docs/threat-model.md). For vulnerability reports, see the [security policy](SECURITY.md).

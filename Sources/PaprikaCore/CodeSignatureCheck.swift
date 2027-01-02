@@ -12,6 +12,7 @@ public enum CodeSignatureCheck {
         case selfInspectionFailed(OSStatus)
         case signingInfoFailed(OSStatus)
         case missingTeamIdentifier
+        case unsafeSessionBuild
 
         public var description: String {
             switch self {
@@ -19,6 +20,8 @@ public enum CodeSignatureCheck {
                 return "SecCodeCopySelf failed (OSStatus \(s))"
             case .signingInfoFailed(let s):
                 return "SecCodeCopySigningInformation failed (OSStatus \(s))"
+            case .unsafeSessionBuild:
+                return "Timed approvals require a signed build without com.apple.security.get-task-allow. See docs/building.md."
             case .missingTeamIdentifier:
                 return """
                     This paprika binary has no code-signing team identifier.
@@ -26,9 +29,7 @@ public enum CodeSignatureCheck {
                     proper Apple Development or Developer ID certificate — an
                     ad-hoc signature (`codesign --sign -`) will not work.
 
-                    Build and sign with scripts/codesign.sh, then run paprika
-                    from the resulting .app bundle:
-                        .build/release/Paprika.app/Contents/MacOS/paprika
+                    Follow docs/building.md and run paprika from the signed app bundle.
                     """
             }
         }
@@ -38,6 +39,36 @@ public enum CodeSignatureCheck {
     /// Problem describing why it couldn't be determined / is missing.
     @discardableResult
     public static func requireTeamIdentifier() throws -> String {
+        let info = try signingInformation()
+        guard let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty else {
+            throw Problem.missingTeamIdentifier
+        }
+        return team
+    }
+
+    /// A debug build can still use one-shot approvals. Never retain
+    /// authentication if we cannot establish the binary's entitlements.
+    static let permitsSigningSessions = permitsSessions(in: try? signingInformation())
+
+    package static var sessionSettingsNote: String? {
+        settingsNote(permitted: permitsSigningSessions)
+    }
+
+    static func settingsNote(permitted: Bool) -> String? {
+        guard !permitted else { return nil }
+        return "This build cannot use timed approvals. The limits below are saved settings only."
+    }
+
+    static func permitsSessions(in info: [String: Any]?) -> Bool {
+        guard let info, let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty,
+              let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] else {
+            return false
+        }
+        guard let value = entitlements["com.apple.security.get-task-allow"] else { return true }
+        return (value as? Bool) == false
+    }
+
+    private static func signingInformation() throws -> [String: Any] {
         var codeRef: SecCode?
         let copyStatus = SecCodeCopySelf([], &codeRef)
         guard copyStatus == errSecSuccess, let code = codeRef else {
@@ -55,10 +86,6 @@ public enum CodeSignatureCheck {
             throw Problem.signingInfoFailed(infoStatus)
         }
 
-        let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String
-        guard let team = teamID, !team.isEmpty else {
-            throw Problem.missingTeamIdentifier
-        }
-        return team
+        return info
     }
 }

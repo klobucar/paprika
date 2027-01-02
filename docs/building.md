@@ -22,7 +22,7 @@ Before you begin, you'll need all three of the following.
 
 3. Put `.build/release/paprika` in `Paprika.app/Contents/MacOS/`. In `Contents/Info.plist`, set `CFBundleExecutable` to `paprika`, `CFBundleIdentifier` to `com.paprika.agent`, and `CFBundlePackageType` to `APPL`. Copy the provisioning profile to `Contents/embedded.provisionprofile`.
 
-4. Create a `local-entitlements.plist` that matches the profile. Use your team ID for `com.apple.developer.team-identifier` and `TEAMID.com.paprika.agent` for both `com.apple.application-identifier` and the entry in the `keychain-access-groups` array. Set `com.apple.security.get-task-allow` to true for the development build. Substitute your signing identity below.
+4. Create a `local-entitlements.plist` that matches the profile. Use your team ID for `com.apple.developer.team-identifier` and `TEAMID.com.paprika.agent` for both `com.apple.application-identifier` and the entry in the `keychain-access-groups` array. Leave `com.apple.security.get-task-allow` out of the entitlements. Enable it only for a separate build you intend to debug. Paprika disables timed approvals in that build, including sessions already enabled for a key. Substitute your signing identity below.
 
    ```sh
    codesign --force --sign "Apple Development: YOUR NAME" \
@@ -31,3 +31,13 @@ Before you begin, you'll need all three of the following.
    ```
 
 macOS uses the profile to authorize the keychain access group. The development build runs on Macs covered by the profile.
+
+## Test timed approvals on a Mac
+
+With the signed build running as your agent, run the following from the repository root. End any existing signing session first. The test creates and deletes a disposable P-256 key and leaves two entries in the audit log.
+
+```sh
+bash Tests/Integration/signing-sessions.sh /path/to/Paprika.app/Contents/MacOS/paprika
+```
+
+Approve the settings change with Touch ID. Check that the **Don't ask again for the next signature** checkbox is off initially, then select it and approve. The second signature should complete without another prompt. Check that the icon flashes **Signed · 2/2**, then the countdown clears and the icon stays. The test verifies both signatures, their shared audit ID, and concurrent changes to the saved policy.

@@ -31,6 +31,11 @@ public enum KeyManagerError: Error, CustomStringConvertible {
 }
 
 open class KeyManager {
+    func sessionPolicy(_ fingerprint: String) -> SessionPolicy? {
+        guard CodeSignatureCheck.permitsSigningSessions else { return nil }
+        return SessionPolicyStore.keychain.read(fingerprint)
+    }
+
     public static let tagPrefix = "com.paprika.keys."
 
     /// Software `ssh-mldsa44-ed25519` keys, wrapped by the enclave. Kept
@@ -130,6 +135,14 @@ open class KeyManager {
     }
 
     open func deleteKey(name: String) throws {
+        // The session policy goes first: it is keyed by fingerprint, so
+        // once the key is gone nothing could find it again. Turning
+        // sessions off takes no Touch ID; only allowing them does. An open
+        // grant for the key ends on the agent's next check.
+        if let key = try getKey(name: name), let point = getPublicKeyData(key: key),
+           let blob = SSHKeyFormat.ecdsaPublicKeyBlob(point: point) {
+            try SessionPolicyStore.keychain.update(SSHKeyFormat.fingerprint(blob: blob), git: .off, ssh: .off)
+        }
         let tag = (Self.tagPrefix + name).data(using: .utf8)!
         let query: [String: Any] = [
             kSecClass as String: kSecClassKey,
@@ -220,14 +233,16 @@ open class KeyManager {
     /// Sign `data` and return the SSH signature blob for the key's type.
     /// See `sign` for `context`.
     open func sshSignature(data: Data, keyName: String, reason: String,
-                           context: LAContext? = nil) throws -> Data {
+                           context: LAContext? = nil, expectedEnclaveKey: Data? = nil) throws -> Data {
         if let key = try getKey(name: keyName) {
             guard let point = getPublicKeyData(key: key), let curve = ECCurve(publicPoint: point) else {
                 throw KeyManagerError.unsupportedKey("'\(keyName)' is not on a curve Paprika supports")
             }
-            let der = try sign(data: data, keyName: keyName, reason: reason, context: context)
+            let der = try sign(data: data, keyName: keyName, reason: reason, context: context,
+                               expectedEnclaveKey: expectedEnclaveKey)
             return try SSHKeyFormat.ecdsaSignatureBlob(curve: curve, der: der)
         }
+        guard expectedEnclaveKey == nil else { throw KeyManagerError.itemNotFound }
         let signature = try postQuantum.sign(
             data: data, name: keyName, reason: reason + " (software post-quantum key)", context: context)
         return MLDSA44Ed25519.signatureBlob(signature: signature)
@@ -235,39 +250,31 @@ open class KeyManager {
 
     /// Sign `data` with an enclave key.
     ///
-    /// `context` is the caller's authentication for this one signature. If
+    /// `context` is the caller's authentication for this signature. If
     /// the user has already put their fingerprint into it, the enclave
     /// accepts that and nothing more is asked. If they haven't, or there
     /// is no context, the system Touch ID dialog comes up and shows
     /// `reason`, which should say what is being signed ("SSH auth as foo
     /// (ssh-connection)", "sign git commit or tag", etc.).
     ///
-    /// A context must never be passed for a second signature: one Touch ID
-    /// approval covers one signature.
+    /// Only a matching, explicitly authorized session may reuse a context.
     open func sign(data: Data, keyName: String, reason: String = "Paprika: authorize SSH signing",
-                   context: LAContext? = nil) throws -> Data {
-        let tag = (Self.tagPrefix + keyName).data(using: .utf8)!
+                   context: LAContext? = nil, expectedEnclaveKey: Data? = nil) throws -> Data {
         // No context from the caller means a fresh one: no cached
         // authentication carries over, so the Secure Enclave demands
         // Touch ID every time.
         let context = context ?? LAContext()
         context.localizedReason = reason
 
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: tag,
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecReturnRef as String: true,
-            kSecUseAuthenticationContext as String: context
-        ]
+        let key = try signingKey(name: keyName, context: context)
 
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess else {
-            throw KeyManagerError.signingFailed("Could not retrieve key '\(keyName)' for signing (OSStatus \(status))")
+        // A name can be deleted and reused while an approval is open.
+        if let expectedEnclaveKey {
+            guard let point = getPublicKeyData(key: key),
+                  SSHKeyFormat.ecdsaPublicKeyBlob(point: point) == expectedEnclaveKey else {
+                throw KeyManagerError.signingFailed("Session key changed")
+            }
         }
-        let key = item as! SecKey
-
         let attributes = SecKeyCopyAttributes(key) as? [String: Any]
         guard let bits = attributes?[kSecAttrKeySizeInBits as String] as? Int, let curve = ECCurve(bits: bits) else {
             throw KeyManagerError.unsupportedKey("'\(keyName)' is not on a curve Paprika supports")
@@ -294,6 +301,25 @@ open class KeyManager {
         return signature as Data
     }
     
+    /// Resolve the actual signing key with the supplied authentication.
+    func signingKey(name keyName: String, context: LAContext) throws -> SecKey {
+        let tag = (Self.tagPrefix + keyName).data(using: .utf8)!
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: tag,
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecReturnRef as String: true,
+            kSecUseAuthenticationContext as String: context
+        ]
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess else {
+            throw KeyManagerError.signingFailed("Could not retrieve key '\(keyName)' for signing (OSStatus \(status))")
+        }
+        return item as! SecKey
+    }
+
     open func getPublicKeyData(key: SecKey) -> Data? {
         guard let publicKey = SecKeyCopyPublicKey(key) else { return nil }
         var error: Unmanaged<CFError>?

@@ -119,7 +119,8 @@ struct TestHost {
 
 /// What ssh asks an agent to sign for a login over the connection
 /// `sessionID`, hostbound if `hostKey` is given.
-func loginPayload(user: String, sessionID: Data, hostKey: Data? = nil) -> Data {
+func loginPayload(user: String, sessionID: Data, hostKey: Data? = nil,
+                  userKey: Data = Data("the user's key".utf8)) -> Data {
     var blob = SSHWriter()
     blob.write(sessionID)
     blob.write(UInt8(50))
@@ -129,7 +130,7 @@ func loginPayload(user: String, sessionID: Data, hostKey: Data? = nil) -> Data {
     if let hostKey {
         blob.write(UInt8(1))
         blob.write("ecdsa-sha2-nistp256")
-        blob.write(Data("the user's key".utf8))
+        blob.write(userKey)
         blob.write(hostKey)
     }
     return blob.data
@@ -313,6 +314,54 @@ final class KnownHostsTests: XCTestCase {
         XCTAssertEqual(found.names, ["git?hub.com"])
     }
 
+    func testRevocationOverridesOrdinaryEntriesAcrossFilesAndAliases() throws {
+        let dir = try scratchDirectory()
+        let first = dir.appendingPathComponent("user")
+        let second = dir.appendingPathComponent("system")
+        let allow = "example ssh-ed25519 \(encoded)\n"
+        let revoke = "@revoked * ssh-ed25519 \(encoded) retired\n"
+        for text in [allow + revoke, revoke + allow] {
+            let found = KnownHosts.names(for: key, in: text)
+            XCTAssertTrue(found.known)
+            XCTAssertTrue(found.revoked)
+            XCTAssertEqual(found.names, ["example"])
+        }
+        try allow.write(to: first, atomically: true, encoding: .utf8)
+        try revoke.write(to: second, atomically: true, encoding: .utf8)
+        for files in [[first, second], [second, first]] {
+            let host = KnownHosts(files: files).host(for: key)
+            XCTAssertTrue(host.known)
+            XCTAssertTrue(host.revoked)
+            XCTAssertFalse(host.allowsSession)
+            XCTAssertTrue(SignPurpose(dataToSign: loginPayload(user: "git")).action(to: host).contains("revoked"))
+        }
+        // Even the unscanned tail of a file could contain a revocation.
+        try Data(repeating: 32, count: KnownHosts.maxFileLength + 1).write(to: second)
+        let host = KnownHosts(files: [first, second]).host(for: key)
+        XCTAssertTrue(host.known)
+        XCTAssertTrue(host.lookupIncomplete)
+        XCTAssertFalse(host.allowsSession)
+    }
+
+    func testIncompleteLookupNeverClaimsAnUnlistedHost() throws {
+        let dir = try scratchDirectory()
+        let file = dir.appendingPathComponent("known_hosts")
+        try "|1|c2FsdA==|aGFzaA== ssh-ed25519 \(encoded)\n".write(to: file, atomically: true, encoding: .utf8)
+        // A directory in place of a file makes reading fail even as root.
+        let hosts = KnownHosts(files: [file, dir])
+        let purpose = SignPurpose(dataToSign: loginPayload(user: "git"))
+        let listed = hosts.host(for: key)
+        XCTAssertTrue(listed.known)
+        XCTAssertTrue(listed.lookupIncomplete)
+        XCTAssertFalse(listed.allowsSession)
+        XCTAssertTrue(purpose.action(to: listed).contains("hashed name"))
+        let other = hosts.host(for: Data("another".utf8))
+        XCTAssertFalse(other.known)
+        XCTAssertTrue(other.lookupIncomplete)
+        XCTAssertFalse(other.allowsSession)
+        XCTAssertTrue(purpose.action(to: other).contains("incomplete"))
+    }
+
     func testFilesAreMergedAndMissingOnesSkipped() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ppk-kh-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -354,6 +403,109 @@ final class SignDestinationTests: XCTestCase {
 
     private func line(_ name: String, _ host: TestHost) -> String {
         "\(name) ssh-ed25519 \(host.blob.base64EncodedString())\n"
+    }
+
+    func testSessionMatchesVerifiedHostKeyAcrossConnections() throws {
+        let manager = RecordingKeyManager()
+        manager.policy = SessionPolicy(ssh: .init(SessionAllowance(minutes: 15, signatures: 15)))
+        let key = try XCTUnwrap(manager.publicKeyBlob(name: "test-key"))
+        let approver = ScriptedApprover()
+        approver.choice = SessionAllowance(minutes: 10, signatures: 10)
+        let first = TestHost.ed25519()
+        let second = TestHost.ed25519()
+        let path = try startServer(manager, approver: approver,
+                                   knownHosts: line("server", first) + line("server", second))
+        offMain {
+            // The same host as another account is a different scope.
+            for (host, user) in [(first, "git"), (first, "git"), (second, "git"), (TestHost.ed25519(), "git"),
+                                 (first, "root")] {
+                let client = try RawAgentClient(path: path)
+                let id = Data(UUID().uuidString.utf8)
+                client.send(agentFrame(try host.bind(id)))
+                XCTAssertEqual(client.readFrame(), Data([6]))
+                let login = loginPayload(user: user, sessionID: id, hostKey: host.blob, userKey: key)
+                client.send(agentFrame(try signRequest(for: manager, data: login)))
+                XCTAssertEqual(client.readFrame()?.first, 14)
+            }
+        }
+        XCTAssertEqual(approver.requests.map { $0.session != nil }, [true, true, false, true])
+        guard case .ssh(let user, let host, _)? = approver.requests.last?.session?.kind else {
+            return XCTFail("expected an SSH session offer")
+        }
+        XCTAssertEqual([user, host], ["root", "server"])
+    }
+
+    func testSSHSessionUsesWireUsernameAndExcludesForwardedAndRevokedHosts() throws {
+        let manager = RecordingKeyManager()
+        let limit = SessionAllowance(minutes: 5, signatures: 5)
+        manager.policy = SessionPolicy(ssh: .init(limit))
+        let key = try XCTUnwrap(manager.publicKeyBlob(name: "test-key"))
+        let approver = ScriptedApprover()
+        approver.choice = limit
+        let host = TestHost.ed25519(), revoked = TestHost.ed25519(), hop = TestHost.ed25519()
+        let known = line("example", host) + line("old", revoked) + line("@revoked *", revoked)
+        let log = scratchAuditLog()
+        let path = try startServer(manager, approver: approver, knownHosts: known, auditLog: log)
+        offMain {
+            func login(_ server: TestHost, _ user: String, forwarded: Bool = false) throws {
+                let client = try RawAgentClient(path: path)
+                if forwarded {
+                    client.send(agentFrame(try hop.bind(Data("hop".utf8), forwarding: true)))
+                    XCTAssertEqual(client.readFrame(), Data([6]))
+                }
+                let id = Data(UUID().uuidString.utf8)
+                client.send(agentFrame(try server.bind(id)))
+                XCTAssertEqual(client.readFrame(), Data([6]))
+                let login = loginPayload(user: user, sessionID: id, hostKey: server.blob, userKey: key)
+                client.send(agentFrame(try signRequest(for: manager, data: login)))
+                XCTAssertEqual(client.readFrame()?.first, 14)
+            }
+            try login(host, "caf\u{e9}")
+            try login(host, "caf\u{e9}", forwarded: true)
+            try login(revoked, "caf\u{e9}")
+            try login(host, "caf\u{e9}")
+            try login(host, "cafe\u{301}")
+            try login(host, "cafe\u{301}")
+        }
+        XCTAssertEqual(approver.requests.map { $0.session != nil }, [true, false, false, true])
+        XCTAssertEqual(log.readAll().map(\.approval), ["touch", "touch", "touch", "session", "touch", "session"])
+    }
+
+    func testConnectionWithARefusedBindingNeverUsesASession() throws {
+        let manager = RecordingKeyManager()
+        manager.policy = gitPolicy(15, 15)
+        let approver = ScriptedApprover()
+        approver.choice = SessionAllowance(minutes: 10, signatures: 10)
+        let path = try startServer(manager, approver: approver)
+        var commit = SSHWriter()
+        commit.writeRaw(Data("SSHSIG".utf8))
+        commit.write("git")
+        commit.write("")
+        commit.write("sha256")
+        commit.write(Data(repeating: 1, count: 32))
+        let request = try signRequest(for: manager, data: commit.data)
+        let id = Data(UUID().uuidString.utf8)
+        // A forwarding binding Paprika can't verify: ssh carries on without it.
+        let refused = try TestHost.ed25519().bind(id, forwarding: true, signature: TestHost.ed25519().sign(id))
+        offMain {
+            let local = try RawAgentClient(path: path)
+            local.send(agentFrame(request))
+            XCTAssertEqual(local.readFrame()?.first, 14)   // opens a session
+            let maybeForwarded = try RawAgentClient(path: path)
+            maybeForwarded.send(agentFrame(refused))
+            XCTAssertEqual(maybeForwarded.readFrame(), Data([5]))
+            maybeForwarded.send(agentFrame(request))
+            XCTAssertEqual(maybeForwarded.readFrame()?.first, 14)
+            let forwarded = try RawAgentClient(path: path)
+            forwarded.send(agentFrame(try TestHost.ed25519().bind(id, forwarding: true)))
+            XCTAssertEqual(forwarded.readFrame(), Data([6]))
+            forwarded.send(agentFrame(request))
+            XCTAssertEqual(forwarded.readFrame()?.first, 14)
+            local.send(agentFrame(request))
+            XCTAssertEqual(local.readFrame()?.first, 14)   // still covered
+        }
+        XCTAssertEqual(approver.requests.map { $0.session != nil }, [true, false, false],
+                       "both refused and forwarded connections ask without a session on offer")
     }
 
     func testLoginNamesItsHost() throws {
@@ -404,7 +556,7 @@ final class SignDestinationTests: XCTestCase {
         let request = try XCTUnwrap(approver.requests.first)
         XCTAssertEqual(request.destination?.host, .init(
             names: [], known: false, fingerprint: stranger.fingerprint, keyType: "ECDSA P-256"))
-        XCTAssertEqual(request.action, "SSH login as root to a host not in known_hosts")
+        XCTAssertEqual(request.action, "SSH login to a host not in known_hosts, as root")
         XCTAssertTrue(request.reason.contains(" to host \(stranger.fingerprint), from "), request.reason)
     }
 

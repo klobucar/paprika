@@ -24,7 +24,7 @@ struct Paprika: ParsableCommand {
               export SSH_AUTH_SOCK="$HOME/.paprika/agent.sock"
             """,
         version: BuildVersion.current,
-        subcommands: [Generate.self, Delete.self, Serve.self, Install.self, Uninstall.self, Status.self, Show.self, GitSetup.self]
+        subcommands: [Generate.self, Session.self, Delete.self, Serve.self, Install.self, Uninstall.self, Status.self, Show.self, GitSetup.self]
     )
 }
 
@@ -77,6 +77,78 @@ private func restartFromRealPathIfSymlinked() {
     execv(resolved, argv)
     // exec failed. The agent still works from here; it only goes unregistered.
     unsetenv(marker)
+}
+
+struct Session: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Show or set a key's timed approvals",
+        discussion: """
+            A timed approval lets one Touch ID cover a batch of signatures, until
+            its time or its signatures run out. Git signing and SSH logins are
+            set apart, and both start off. The approval window offers up to the
+            limits set here; Allow once stays the default.
+
+            While a session is open, any process running as you could use it.
+            A Git session covers every repository. An SSH session covers one
+            account on one verified host, and connections opened during it stay
+            open after it ends.
+
+            Allowing takes Touch ID. Turning off doesn't, and ends an open session.
+
+              paprika session github                       # show
+              paprika session github --git 5m --limit 5
+              paprika session github --ssh off
+            """
+    )
+
+    @Argument(help: "Name of the key")
+    var name: String
+
+    @Option(help: "Git signing: the longest session, 1m to 30m, or off")
+    var git: String?
+
+    @Option(help: "SSH logins: the longest session, 1m to 30m, or off")
+    var ssh: String?
+
+    @Option(help: "Most signatures in one session, \(SessionAllowance.signatureRange.lowerBound) to \(SessionAllowance.signatureRange.upperBound), counting the first (default 5)")
+    var limit: Int?
+
+    private func change(_ value: String?) throws -> SessionChange {
+        guard let value else { return .keep }
+        if value == "off" { return .off }
+        guard value.hasSuffix("m"), let minutes = Int(value.dropLast()),
+              SessionAllowance.minuteRange.contains(minutes) else {
+            throw ValidationError("Choose 1m through 30m, or off")
+        }
+        return .allow(SessionAllowance(minutes: minutes, signatures: limit ?? 5))
+    }
+
+    func validate() throws {
+        let git = try change(git), ssh = try change(ssh)
+        if let limit {
+            guard SessionAllowance.signatureRange.contains(limit) else {
+                throw ValidationError("--limit must be \(SessionAllowance.signatureRange.lowerBound) through \(SessionAllowance.signatureRange.upperBound)")
+            }
+            let allowing = [git, ssh].contains { if case .allow = $0 { true } else { false } }
+            guard allowing else { throw ValidationError("--limit goes with --git or --ssh and a duration") }
+        }
+    }
+
+    func run() throws {
+        try CodeSignatureCheck.requireTeamIdentifier()
+        let keyManager = KeyManager()
+        if git != nil || ssh != nil {
+            try keyManager.changeSessions(name: name, git: try change(git), ssh: try change(ssh))
+        }
+        let limits = try keyManager.sessionLimits(name: name)
+        func show(_ allowance: SessionAllowance?) -> String {
+            allowance.map { "up to \($0.signatures) signatures within \($0.minutes) min" } ?? "off"
+        }
+        if let note = CodeSignatureCheck.sessionSettingsNote { print(note) }
+        print("Timed approvals for '\(name.terminalSafe)':")
+        print("  Git signing  \(show(limits.git))")
+        print("  SSH logins   \(show(limits.ssh))")
+    }
 }
 
 struct Generate: ParsableCommand {
@@ -216,6 +288,9 @@ struct Serve: ParsableCommand {
             """
     )
 
+    @Flag(help: "Only show the menu bar icon during a signing session")
+    var hideWhenIdle = false
+
     func run() throws {
         restartFromRealPathIfSymlinked()
         try CodeSignatureCheck.requireTeamIdentifier()
@@ -244,17 +319,19 @@ struct Serve: ParsableCommand {
         let socketPath = socketDir.appendingPathComponent("agent.sock").path
 
         // Sign requests are shown in a window of Paprika's own, which needs
-        // an app on the main thread. An accessory app has no Dock icon and
-        // no menu bar. Outside a login session (over ssh, say) there is no
+        // an app on the main thread. An accessory app has no Dock icon.
+        // Outside a login session (over ssh, say) there is no
         // screen to put a window on, and the agent runs as it did before
         // it had one.
         let app: NSApplication? = CGSessionCopyCurrentDictionary() == nil ? nil : .shared
         app?.setActivationPolicy(.accessory)
 
         let keyManager = KeyManager()
-        let server = AgentServer(socketPath: socketPath, keyManager: keyManager,
+        let audit = AuditLog.default()
+        let server = AgentServer(socketPath: socketPath, keyManager: keyManager, auditLog: audit,
                                  approver: app == nil ? nil : ApprovalWindow())
 
+        let monitor = app.map { _ in SessionMonitor(server.session) }
         try server.start()
 
         // Graceful shutdown: unlink the socket on SIGTERM (launchd stop)
@@ -266,6 +343,7 @@ struct Serve: ParsableCommand {
         signal(SIGINT,  SIG_IGN)
 
         let shutdown: @Sendable () -> Void = {
+            server.session.end()
             unlink(socketPath)
             Darwin.exit(0)
         }
@@ -276,12 +354,20 @@ struct Serve: ParsableCommand {
         intSource.setEventHandler(handler: shutdown)
         intSource.resume()
 
-        withExtendedLifetime((termSource, intSource)) {
-            // Both serve the main queue, where the signal handlers run.
-            if let app { app.run() }
-            dispatchMain()
-        }
+        monitor?.start(manager: keyManager, audit: audit, hideWhenIdle: hideWhenIdle, quit: shutdown)
+        // Held for the life of the process. withExtendedLifetime can't do
+        // this around a body that never returns: with nothing after it, the
+        // optimizer released the menu bar monitor as soon as it started.
+        Resident.objects = [termSource, intSource, monitor as Any]
+        // Both serve the main queue, where the signal handlers run.
+        if let app { app.run() }
+        dispatchMain()
     }
+}
+
+/// What the agent needs until it exits.
+enum Resident {
+    nonisolated(unsafe) static var objects: [Any] = []
 }
 
 struct Install: ParsableCommand {
@@ -293,6 +379,9 @@ struct Install: ParsableCommand {
             If you move the app later, run install again.
             """
     )
+
+    @Flag(help: "Have the agent show its menu bar icon only during a signing session")
+    var hideWhenIdle = false
 
     func run() throws {
         let label = LaunchAgent.label
@@ -324,7 +413,7 @@ struct Install: ParsableCommand {
                 """)
         }
 
-        try LaunchAgent.plist(executablePath: executablePath).write(to: plistCacheURL, options: .atomic)
+        try LaunchAgent.plist(executablePath: executablePath, hideWhenIdle: hideWhenIdle).write(to: plistCacheURL, options: .atomic)
         print("Installed launchd agent to \(plistCacheURL.path)")
         print("Executable path: \(executablePath)")
         print("")
@@ -370,9 +459,9 @@ struct Status: ParsableCommand {
 
         // --- binary identity ---
         print("=== binary ===")
-        print("  version:        \(BuildVersion.current)")
+        print("  version:        \(BuildVersion.current.terminalSafe)")
         if let team = try? CodeSignatureCheck.requireTeamIdentifier() {
-            print("  code signature: valid, team \(team)")
+            print("  code signature: valid, team \(team.terminalSafe)")
         } else {
             print("  code signature: ad-hoc or invalid (SE access will fail)")
         }
@@ -388,7 +477,7 @@ struct Status: ParsableCommand {
                 print("  state:        loaded")
             } else {
                 print("  state:        plist present but not loaded")
-                print("  load with:    launchctl bootstrap gui/$UID \(plistPath.path)")
+                print("  load with:    launchctl bootstrap gui/$UID \(plistPath.path.terminalSafe)")
             }
         } else {
             print("  plist:        not installed")
@@ -424,7 +513,7 @@ struct Status: ParsableCommand {
                 if let blob = try? keyManager.publicKeyBlob(name: name),
                    let pub = SSHKeyFormat.publicKeyLine(blob: blob) {
                     let software = (try? keyManager.isPostQuantum(name: name)) == true
-                    print("  \(name)\(software ? "  (software post-quantum key, enclave-wrapped)" : "")")
+                    print("  \(name.terminalSafe)\(software ? "  (software post-quantum key, enclave-wrapped)" : "")")
                     print("    \(SSHKeyFormat.fingerprint(blob: blob))")
                     print("    \(pub.prefix(70))...")
                     if pub.hasPrefix(ECCurve.p384.sshKeyType + " "), p384Missing {
@@ -432,7 +521,7 @@ struct Status: ParsableCommand {
                         print("    key can't sign. Create a new key and register its public key.")
                     }
                 } else {
-                    print("  \(name)  (inaccessible)")
+                    print("  \(name.terminalSafe)  (inaccessible)")
                 }
             }
         }
@@ -467,11 +556,11 @@ struct Status: ParsableCommand {
         } else {
             let recent = Array(entries.suffix(tail))
             for entry in recent {
-                print("  \(entry.ts)  \(entry.key)  \(entry.context)")
+                print(entry.terminalLine)
             }
             print("")
             print("  showing last \(recent.count) of \(entries.count) entries")
-            print("  log file: \(auditPath.path)")
+            print("  log file: \(auditPath.path.terminalSafe)")
         }
     }
 
@@ -509,7 +598,7 @@ struct Status: ParsableCommand {
         guard process.terminationStatus == 0 else { return nil }
         let value = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (value?.isEmpty ?? true) ? nil : value
+        return (value?.isEmpty ?? true) ? nil : value?.terminalSafe
     }
 }
 
